@@ -13,13 +13,17 @@
 #
 # Installs everything the demo needs into user-local locations (no sudo):
 #   uv + mitmproxy (the Outbox proxy), Node + srt (the confinement wall),
-#   socat (Linux only — srt's namespace bridge, extracted without sudo),
-# then runs the mock-agent race as a smoke test.
+#   socat, bubblewrap, and ripgrep on Linux when missing.
+# The mock-agent race is run by demo.sh.
 # NOTE: "stage" is a placeholder name, pending a real name/trademark check.
 set -euo pipefail
 cd "$(dirname "$0")"
 START=$SECONDS
 OS="$(uname -s)"
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--deps-only" ]; }; then
+  echo "Usage: ./install.sh [--deps-only]" >&2
+  exit 2
+fi
 step() { echo; echo "== $1 =="; }
 
 step "checking prerequisites"
@@ -48,39 +52,54 @@ fi
 if ! command -v mitmdump >/dev/null; then
   uv tool install mitmproxy
 fi
-mitmdump --version | head -1
+mitmdump --version
 
 step "node + srt (confinement wall)"
 find_srt() {
-  command -v srt 2>/dev/null && return 0
-  ls "$HOME"/.nvm/versions/node/*/bin/srt 2>/dev/null | tail -1
+  python3 -c 'import stage; print(stage.find_srt() or "")'
 }
 node_ok() {
-  # srt requires Node >= 22.12 (its package engines field).
-  command -v node >/dev/null && node -e "process.exit(parseInt(process.versions.node, 10) >= 22 ? 0 : 1)" 2>/dev/null
+  command -v node >/dev/null && node -e '
+    const [major, minor] = process.versions.node.split(".").map(Number);
+    process.exit(major > 22 || (major === 22 && minor >= 12) ? 0 : 1)
+  ' 2>/dev/null
 }
 if [ -z "$(find_srt)" ]; then
-  # nvm route whenever npm is missing OR node is too old for srt. (Checking
-  # npm, not node: Ubuntu's nodejs package ships /usr/bin/node with NO npm,
-  # and srt is an npm package; a node that bundles npm fixes both.)
   if ! command -v npm >/dev/null || ! node_ok; then
-    if [ ! -s "$HOME/.nvm/nvm.sh" ]; then
-      curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
+    if [ -z "${NVM_DIR:-}" ]; then
+      if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+        NVM_DIR="$XDG_CONFIG_HOME/nvm"
+      else
+        NVM_DIR="$HOME/.nvm"
+      fi
     fi
-    export NVM_DIR="$HOME/.nvm"
+    export NVM_DIR
+    mkdir -p "$NVM_DIR"
+    if [ ! -s "$NVM_DIR/nvm.sh" ]; then
+      curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | PROFILE=/dev/null bash
+    fi
+    if [ ! -s "$NVM_DIR/nvm.sh" ]; then
+      echo "nvm installation failed: $NVM_DIR/nvm.sh is missing." >&2
+      exit 1
+    fi
     set +u
-    [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+    . "$NVM_DIR/nvm.sh"
     nvm install 24
     nvm use 24
     set -u
     hash -r
-    command -v npm >/dev/null || { echo "npm still unavailable after nvm install — cannot install srt."; exit 1; }
-    node_ok || { echo "node is still < 22 after nvm install — cannot install srt."; exit 1; }
+    command -v npm >/dev/null || { echo "npm still unavailable after nvm install." >&2; exit 1; }
+    node_ok || { echo "Node 22.12+ is required by srt." >&2; exit 1; }
   fi
   npm install -g @anthropic-ai/sandbox-runtime \
     || npm install -g --prefix "$HOME/.local" @anthropic-ai/sandbox-runtime
 fi
-echo "srt: $(find_srt)"
+srt_path="$(find_srt)"
+if [ -z "$srt_path" ]; then
+  echo "srt installation failed: executable not found." >&2
+  exit 1
+fi
+echo "srt: $srt_path"
 
 if [ "$OS" = "Linux" ]; then
 step "socat + bubblewrap + ripgrep (srt dependencies, no sudo)"
@@ -94,8 +113,8 @@ extract_deb() {  # $1 = package, $2 = binary to check afterwards
     if (cd tools && apt-get download "$1" >/dev/null 2>&1 && dpkg-deb -x "$1"_*.deb "$1-x"); then
       echo "$2 extracted to tools/$1-x (stage.py finds it there automatically)"
     else
-      echo "WARNING: could not obtain $1 — 'race --wall' will refuse to run;"
-      echo "         the cooperative 'race' still works. Install $1 and retry for the wall."
+      echo "Could not install $1. Install the system package and run ./install.sh again." >&2
+      return 1
     fi
   fi
 }
@@ -109,15 +128,11 @@ extract_deb ripgrep rg
 # the extraction is a fallback, not the preferred route.
 fi
 
-step "smoke test: mock-agent race"
-python3 stage.py init
-python3 stage.py race
+if [ "$#" -eq 0 ]; then
+  step "initialize mock repository"
+  python3 stage.py init
+fi
 
 echo
-echo "== done in $((SECONDS - START))s =="
-echo "Next steps:"
-echo "  python3 prod_server.py &                 # mock prod + dashboard on :9001"
-echo "  python3 stage.py run --wall              # everyday N=1: one agent, staged"
-echo "  python3 stage.py race --wall             # showcase: 3 agents race, prod stays 0"
-echo "  python3 stage.py commit branch-c         # merge a winner, replay its staged actions"
-echo "Keep this on your PATH for future shells:  export PATH=\"\$HOME/.local/bin:\$PATH\""
+echo "Dependencies installed in $((SECONDS - START))s. Run ./demo.sh to try the walled race."
+echo "For manual commands, add \$HOME/.local/bin to your PATH."

@@ -2,10 +2,10 @@
 
 ![Demo: three Codex agents race in walled branches; prod stays at zero until one branch is committed](demo.gif)
 
-**Race 3 agents on your real repo. Nothing fires until you commit the winner.**
+**Race three agents. Pick a winner. Replay only that branch’s staged actions.**
 
 ```bash
-./install.sh
+./demo.sh
 ```
 
 Fast agents are easy to get. Letting one loose on your real project is the scary part: the same run that fixes your bug can also publish the post, send the email, or delete the config — and neither `git diff` nor a permission prompt shows you the whole picture before it happens.
@@ -24,7 +24,7 @@ The clip above is a real run: three Codex agents, one task ("fix the pricing bug
 | Environment | Status |
 |---|---|
 | **Windows 10/11 via WSL2 (Ubuntu)** | **Supported — primary environment, fully tested.** The entire proof suite ran here. Prerequisite: your repo lives on the WSL/Linux filesystem (e.g. `~/project`), **not** on `/mnt/c` — cross-filesystem access is slow and degrades worktree behaviour. |
-| **Linux (Ubuntu, native)** | Supported — same code path as WSL2. One named exception: **Ubuntu 26.04's stock AppArmor profile** confines the wall's sandbox helper in a way that breaks its seccomp setup; stage detects this at preflight and refuses with the condition named (see *Platform notes*). Verified on pinned 24.04 and 26.04 CI runners. |
+| **Linux (Ubuntu, native)** | Supported where wall preflight passes. Some stock 24.04 images and stock 26.04 restrict the wall’s sandbox helper. The tested Ubuntu runners exercised the named refusal and then ran the proof suite with an adjusted CI profile (see *Platform notes*). |
 | **macOS (Apple Silicon and Intel)** | Supported via `srt`'s Seatbelt backend; the full proof suite runs on both architectures in CI (GitHub Actions) on every push. |
 | **Native Windows (PowerShell/CMD, no WSL2)** | **Not supported in v0.1.** The confinement backend depends on Linux primitives (bubblewrap + network namespaces via `srt`; Seatbelt on macOS). A native Windows backend would be separate work and is not implied anywhere in this repo. |
 
@@ -32,15 +32,19 @@ Windows via WSL2: supported and tested. Native Windows: not yet.
 
 ### Platform notes
 
-**Ubuntu 26.04 (stock AppArmor).** Ubuntu 26.04 ships an AppArmor profile (`bwrap-userns-restrict`) that confines bubblewrap children under `unpriv_bwrap`, which breaks the seccomp setup stage's wall depends on. stage detects this before anything runs: the preflight probe reads its own confinement state, and the run refuses with the condition named rather than starting degraded or crashing obscurely. Ubuntu documents a profile option for restoring user-namespace functionality to bwrap; whether to apply it on your machine is your call — stage will not change your host's security policy, and this README does not walk you through weakening it. Ubuntu 24.04's stock profile does not have this condition. Both are exercised in CI on pinned runners: 24.04 stock (full suite), 26.04 stock (detection), 26.04 with the profile adjusted on the throwaway runner (full suite).
+**Ubuntu 26.04 (stock AppArmor).** Ubuntu 26.04 ships an AppArmor profile (`bwrap-userns-restrict`) that confines bubblewrap children under `unpriv_bwrap`, which breaks the seccomp setup stage's wall depends on. stage detects this before anything runs: the preflight probe reads its own confinement state, and the run refuses with the condition named rather than starting degraded or crashing obscurely. Ubuntu documents a profile option for restoring user-namespace functionality to bwrap; whether to apply it on your machine is your call — stage will not change your host's security policy, and this README does not walk you through weakening it. Some Ubuntu 24.04 images also refuse at preflight. The pinned 24.04 and 26.04 runners have both needed a profile adjustment on the throwaway runner to run the full suite.
 
 ## Quickstart
 
-One command installs everything (user-local, no sudo) and finishes by running the mock-agent race as a smoke test:
+Run the bundled race with three scripted agents and a local mock service. It needs no model account.
 
 ```bash
-./install.sh
+./demo.sh
 ```
+
+The command installs user-local dependencies, binds the mock service to an available loopback port, waits for it to respond, and runs the race under the wall in a fresh temporary workspace. Open the review path printed by the command. Type `branch-c` at the prompt to approve the publish and webhook, or press Enter to leave without replay. The service stops when the command exits. The workspace stays available for the review and receipt.
+
+For the manual commands below, run `./install.sh` to set up dependencies and initialize the demo repository in this checkout. Add `$HOME/.local/bin` to your `PATH` if it is missing.
 
 ### The everyday workflow: one agent, staged (N=1)
 
@@ -120,7 +124,7 @@ This is a working prototype with sharp edges, listed so you don't have to discov
 
 - **Read-after-write is unsolved — and it is the common hard case.** If step 5 of an agent's work needs the real response of step 4's staged write, a synthetic `202` won't save it. The canonical failure is a chained workflow: *open a draft PR → take the PR number from the response → comment on that PR → post the link to Slack.* Steps 2–4 all depend on a server-assigned ID the staged step never produced, so the chain is planned against a fiction. Fire-and-forget actions (publish, notify, delete) stage cleanly; chained, ID-dependent workflows are the known frontier, not a solved feature.
 - **GraphQL does not fit the classifier.** Classification is method-based (mutations stage, reads pass). GraphQL sends reads as POSTs, so GraphQL *queries* get staged as if they were mutations — safe, but it breaks GraphQL read flows. A policy layer that inspects GraphQL bodies is future work; today, GraphQL-heavy APIs are a poor fit.
-- **Commit replay can partially fail, and says so.** Files merge first; then staged actions replay in order. Live HTTP is not atomic: if action 2 of 4 fails (a 409, an expired nonce, a changed world), the drain **stops** — action 1 has fired, action 2 failed, actions 3–4 are never attempted — and commit reports exactly that, with prod's resulting state read back and shown. Nothing is silently skipped or retried. The state has a name in the spec: `partial`.
+- **Each review can be approved once.** Commit claims the review before merging and replaying. The receipt in `.stage/index.html` and `.stage/commit_receipt.json` records each replay outcome and the mock service counters observed before and after. Files merge first, then actions replay in order. If a request fails, replay stops and the receipt lists the actions that were never attempted. If a request was sent without a response, its delivery remains unknown. A repeat commit never resends actions from that review.
 - **The destructive flag is a backstop, not a guarantee.** A heuristic classifier flags DELETEs and bulk sends as `DESTRUCTIVE`, and commit refuses those branches without an explicit override. But *every* mutation is staged regardless of its label — the flag only governs the extra warning. A harmful `PUT` labelled `SAFE` still sits in the outbox in front of you; the review is the protection, the flag is a highlight.
 - **The demo's "production" is a mock server** on localhost, by design. The staging mechanism is real; the world it protects in the demo is not.
 - **The agent's own traffic rides along.** A real agent's API calls pass through the tunnel unlogged and unstaged (they're how it thinks), and its read requests *are* logged — including any file downloads its runtime makes. The diff shows reads; it does not pretend they are all task-relevant.

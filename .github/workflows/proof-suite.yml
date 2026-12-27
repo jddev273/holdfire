@@ -26,7 +26,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Start mock prod (install.sh's smoke race needs it live)
+      - name: Start mock prod for proof runs
         run: |
           nohup python3 prod_server.py > prod.log 2>&1 &
           for i in $(seq 1 30); do
@@ -55,7 +55,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Start mock prod (install.sh's smoke race needs it live)
+      - name: Start mock prod for proof runs
         run: |
           nohup python3 prod_server.py > prod.log 2>&1 &
           for i in $(seq 1 30); do
@@ -124,7 +124,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Start mock prod (install.sh's smoke race needs it live)
+      - name: Start mock prod for proof runs
         run: |
           nohup python3 prod_server.py > prod.log 2>&1 &
           for i in $(seq 1 30); do

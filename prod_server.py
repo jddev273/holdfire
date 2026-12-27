@@ -182,5 +182,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print(f"Prod dashboard live at http://{HOST}:{PORT}/")
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    with ThreadingHTTPServer((HOST, PORT), Handler) as server:
+        PORT = server.server_port
+        print(f"Prod dashboard live at http://{HOST}:{PORT}/", flush=True)
+        server.serve_forever()

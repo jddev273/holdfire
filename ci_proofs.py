@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -121,6 +122,12 @@ def main() -> int:
         res = stage_cmd("commit", "branch-c")
         check("coop commit branch-c exits 0", res.returncode == 0, res.stdout.strip()[-200:] if res.returncode else "")
         check("coop commit: exactly publish+webhook fired", state_is(prod_state(), 1, 0, 1))
+        repeat = stage_cmd("commit", "branch-c")
+        check("repeat commit refused", repeat.returncode != 0 and "Approval already used" in repeat.stderr)
+        other = stage_cmd("commit", "branch-b")
+        check("consumed race also refuses a different winner",
+              other.returncode != 0 and "Approval already used" in other.stderr)
+        check("repeat commit: prod still has one publish and one webhook", state_is(prod_state(), 1, 0, 1))
 
         # --- walled race + commit ------------------------------------------
         prod_reset()
@@ -128,9 +135,34 @@ def main() -> int:
         res = stage_cmd("race", "--wall")
         check("walled race exits 0", res.returncode == 0, res.stderr.strip()[-200:] if res.returncode else "")
         check("walled race: prod untouched", state_is(prod_state(), 0, 0, 0))
-        res = stage_cmd("commit", "branch-c")
-        check("walled commit branch-c exits 0", res.returncode == 0)
-        check("walled commit: exactly publish+webhook fired", state_is(prod_state(), 1, 0, 1))
+        before = prod_state()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            commits = [pool.submit(stage_cmd, "commit", "branch-c") for _ in range(2)]
+            results = [commit.result() for commit in commits]
+        refused = [result for result in results if result.returncode != 0]
+        check("concurrent commits: one approval succeeds and one is refused",
+              len(refused) == 1 and any(
+                  reason in refused[0].stderr
+                  for reason in ("Another stage command is in progress", "Approval already used")
+              ))
+        after = prod_state()
+        check("concurrent commits: exactly publish+webhook fired", state_is(after, 1, 0, 1))
+
+        receipt = json.loads((ROOT / ".stage" / "commit_receipt.json").read_text(encoding="utf-8"))
+        expected_counts = [
+            {"posts": len(state["published_posts"]), "emails": state["emails_sent"],
+             "webhooks": len(state["webhooks"]), "config_deleted": state["config_deleted"]}
+            for state in (before, after)
+        ]
+        check("commit receipt matches independently measured service state",
+              [receipt["before"], receipt["after"]] == expected_counts and receipt["status"] == "clean")
+        check("commit receipt records both confirmed HTTP responses",
+              [(action["path"], action["outcome"], action.get("http_status")) for action in receipt["actions"]]
+              == [("/api/publish", "confirmed", 200), ("/api/webhook", "confirmed", 200)])
+        review = (ROOT / ".stage" / "index.html").read_text(encoding="utf-8")
+        check("review shows settled receipt with observed before and after",
+              "Commit receipt" in review and "posts=0 emails=0 webhooks=0" in review
+              and "posts=1 emails=0 webhooks=1" in review and "Live prod received 0 mutations" not in review)
 
         # --- N=1 run + commit ------------------------------------------------
         prod_reset()

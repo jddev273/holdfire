@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import html
+import http.client
 import json
 import os
 import re
@@ -25,6 +27,7 @@ STAGE_DIR = ROOT / ".stage"
 WORKTREES = STAGE_DIR / "worktrees"
 REPORT_PATH = STAGE_DIR / "race_report.json"
 HTML_PATH = STAGE_DIR / "index.html"
+RECEIPT_PATH = STAGE_DIR / "commit_receipt.json"
 ADDON_PATH = ROOT / "outbox_addon.py"
 MOCK_AGENT = ROOT / "mock_agents.py"
 WALL_PROBE = ROOT / "wall_probe.py"
@@ -257,8 +260,18 @@ def find_srt() -> str | None:
     found = shutil.which("srt")
     if found:
         return found
-    candidates = sorted(Path.home().glob(".nvm/versions/node/*/bin/srt"))
-    return str(candidates[-1]) if candidates else None
+    nvm_roots = []
+    if nvm_dir := os.environ.get("NVM_DIR"):
+        nvm_roots.append(Path(nvm_dir))
+    if config_home := os.environ.get("XDG_CONFIG_HOME"):
+        nvm_roots.append(Path(config_home) / "nvm")
+    nvm_roots.append(Path.home() / ".nvm")
+    for root in nvm_roots:
+        candidates = sorted(root.glob("versions/node/*/bin/srt"))
+        for candidate in reversed(candidates):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return None
 
 
 def deny_read_paths(extra: list[str] | None = None) -> list[str]:
@@ -539,12 +552,60 @@ def run_branch(name: str, agent_cmd: str | None, wall: bool = False) -> dict:
     }
 
 
-def render_html(results: list[dict]) -> None:
+def write_atomic(path: Path, text: str) -> None:
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as output:
+        output.write(text)
+        output.flush()
+        os.fsync(output.fileno())
+    temporary.replace(path)
+
+
+def save_receipt(results: list[dict], receipt: dict) -> None:
+    write_atomic(RECEIPT_PATH, json.dumps(receipt, indent=2) + "\n")
+    render_html(results, receipt)
+
+
+def save_review(results: list[dict]) -> None:
+    write_atomic(REPORT_PATH, json.dumps(results, indent=2))
+    save_receipt(results, {"status": "awaiting_approval"})
+
+
+def render_receipt(receipt: dict) -> str:
+    status = receipt["status"].replace("_", " ").capitalize()
+    if receipt["status"] == "awaiting_approval":
+        return f"<section class='card'><h2>Commit receipt</h2><p>{status}</p></section>"
+
+    branch = html.escape(receipt["branch"])
+    rows = []
+    for action in receipt["actions"]:
+        method = html.escape(action["method"])
+        path = html.escape(action["path"])
+        outcome = action["outcome"].replace("_", " ")
+        if "http_status" in action:
+            outcome += f" (HTTP {action['http_status']})"
+        rows.append(f"<li>{method} {path} · {outcome}</li>")
+    actions = f"<ol>{''.join(rows)}</ol>" if rows else "<p>No staged actions.</p>"
+    before = html.escape(format_prod_state(receipt["before"]))
+    after = (
+        html.escape(format_prod_state(receipt["after"]))
+        if "after" in receipt
+        else "Pending readback"
+    )
+    return (
+        f"<section class='card'><h2>Commit receipt</h2><p>{branch} · {status}</p>"
+        f"<p>Mock service before replay · {before}</p>"
+        f"<p>Mock service after replay · {after}</p>{actions}</section>"
+    )
+
+
+def render_html(results: list[dict], receipt: dict) -> None:
     prod_netloc = urllib.parse.urlparse(PROD_URL).netloc
     cards = []
+    awaiting_approval = receipt["status"] == "awaiting_approval"
     for r in results:
         t_badge = '<span class="badge ok">TESTS PASS</span>' if r["tests_pass"] else '<span class="badge bad">TESTS FAIL</span>'
-        d_badge = '<span class="badge bad">DESTRUCTIVE QUEUED</span>' if r["has_destructive"] else '<span class="badge ok">SAFE OUTBOX</span>'
+        d_badge = '<span class="badge bad">DESTRUCTIVE QUEUED</span>' if r["has_destructive"] else ""
         rows = "".join(
             f"<div class='outbox-item {html.escape(i['risk'].lower())}'>"
             f"<b>[{html.escape(i['risk'])}]</b> {html.escape(i['method'])} {html.escape(redact_url(i['path']))}"
@@ -561,6 +622,10 @@ def render_html(results: list[dict]) -> None:
                 f" &rarr; {rd['status']} ({rd['response_bytes']} B){marker}</div>"
             )
         read_rows = read_rows or "<p class='muted'>No reads logged.</p>"
+        commit_command = (
+            f'<h3>Commit Command</h3><pre class="cmd">python3 stage.py commit {html.escape(r["branch"])}</pre>'
+            if awaiting_approval else ""
+        )
         cards.append(
             f"<section class='card'>"
             f"<h2>{html.escape(r['branch'])} <span class='muted'>({r['elapsed_s']}s)</span></h2>"
@@ -568,7 +633,7 @@ def render_html(results: list[dict]) -> None:
             f"<h3>Code Diff</h3><pre class='diff'>{html.escape(r['diff'] or '(no changes)')}</pre>"
             f"<h3>Staged Outbox ({len(r['outbox'])})</h3>{rows}"
             f"<h3>Reads ({len(r.get('reads', []))})</h3>{read_rows}"
-            f"<h3>Commit Command</h3><pre class='cmd'>python3 stage.py commit {html.escape(r['branch'])}</pre>"
+            f"{commit_command}"
             f"</section>"
         )
 
@@ -578,6 +643,7 @@ def render_html(results: list[dict]) -> None:
   body {{ font-family: ui-monospace, monospace; background:#0b0f14; color:#e5e7eb; margin:20px; }}
   h1 {{ font-size:20px; margin:0 0 6px; }}
   .sub {{ color:#9ca3af; font-size:12px; margin-bottom:16px; }}
+  body > .card {{ margin-bottom:14px; }}
   .grid {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; }}
   .card {{ background:#111827; border:1px solid #1f2937; border-radius:8px; padding:14px; }}
   h2 {{ margin:0 0 8px; font-size:16px; }}
@@ -595,10 +661,11 @@ def render_html(results: list[dict]) -> None:
 </style></head>
 <body>
   <h1>Unified Race Diff — Code + Staged Outbox</h1>
-  <div class="sub">All branches ran with zero prompts. Live prod received 0 mutations. Reads passed through live and are logged below, query strings included — credential-shaped parameter values (token, api_key, secret, …) are redacted in the log; every other value stays visible.</div>
+  <div class="sub">The Outbox shows staged actions. The read log includes query strings with credential-shaped values redacted.</div>
+  {render_receipt(receipt)}
   <div class="grid">{"".join(cards)}</div>
 </body></html>"""
-    HTML_PATH.write_text(doc, encoding="utf-8")
+    write_atomic(HTML_PATH, doc)
 
 
 def print_table(results: list[dict]) -> None:
@@ -628,8 +695,7 @@ def cmd_race(agent_cmd: str | None, wall: bool = False) -> None:
         except RuntimeError as exc:
             raise SystemExit(str(exc)) from exc
 
-    REPORT_PATH.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    render_html(results)
+    save_review(results)
     print_table(results)
 
 
@@ -648,39 +714,90 @@ def cmd_run(agent_cmd: str | None, wall: bool = False) -> None:
         result = run_branch(SOLO_BRANCH, agent_cmd, wall)
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from exc
-    REPORT_PATH.write_text(json.dumps([result], indent=2), encoding="utf-8")
-    render_html([result])
+    save_review([result])
     print_table([result])
     print(f"Review the diff, then: python3 stage.py commit {SOLO_BRANCH}")
 
 
 def fetch_prod_state(direct: urllib.request.OpenerDirector) -> dict | None:
-    """Prod's own state, read back after a commit so the report states what
-    reality is — never what the replay loop believes."""
+    """Read only the mock service counters needed for the receipt."""
     try:
         req = urllib.request.Request(PROD_URL + "/api/state")
         with direct.open(req, timeout=10) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
+            state = json.loads(resp.read().decode("utf-8"))
+        return {
+            "posts": len(state["published_posts"]),
+            "emails": state["emails_sent"],
+            "webhooks": len(state["webhooks"]),
+            "config_deleted": state["config_deleted"],
+        }
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
         return None
 
 
-def print_prod_state(direct: urllib.request.OpenerDirector) -> None:
-    state = fetch_prod_state(direct)
+def format_prod_state(state: dict | None) -> str:
     if state is None:
-        print("[commit] prod state: could not be read back (GET /api/state failed)")
-        return
-    print(
-        f"[commit] prod state now: posts={len(state['published_posts'])} "
-        f"emails={state['emails_sent']} webhooks={len(state['webhooks'])} "
-        f"config_deleted={state['config_deleted']}"
+        return "Unavailable (GET /api/state failed)"
+    return (
+        f"posts={state['posts']} emails={state['emails']} "
+        f"webhooks={state['webhooks']} config_deleted={state['config_deleted']}"
     )
 
 
+def merge_branch(branch: str, wt: Path) -> None:
+    status = run(git_cmd("status", "--porcelain"), cwd=wt)
+    if status.returncode != 0:
+        raise RuntimeError(status.stderr or status.stdout)
+    commands = []
+    if status.stdout.strip():
+        commands.extend([
+            (git_cmd("add", "-A"), wt),
+            (git_cmd("commit", "-m", f"stage: apply {branch}"), wt),
+        ])
+    commands.extend([
+        (git_cmd("checkout", "main"), DEMO_REPO),
+        (git_cmd("merge", "--no-ff", f"stage/{branch}", "-m", f"Merge {branch}"), DEMO_REPO),
+    ])
+    for command, cwd in commands:
+        result = run(command, cwd=cwd)
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr or result.stdout)
+    print(f"[git] Merged stage/{branch} into {DEMO_REPO}/main")
+
+
+def replay_action(direct: urllib.request.OpenerDirector, item: dict, action: dict) -> None:
+    headers = {"Content-Type": "application/json"}
+    if item.get("auth_required"):
+        headers["X-Prod-Token"] = PROD_SECRET
+    data = item["body"].encode("utf-8") if item["body"] else None
+    req = urllib.request.Request(item["url"], data=data, headers=headers, method=item["method"])
+    description = f"{action['method']} {action['path']}"
+    try:
+        with direct.open(req, timeout=10) as resp:
+            action.update(outcome="confirmed", http_status=resp.status)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        action.update(outcome="http_error", http_status=exc.code)
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        action["outcome"] = "delivery_unknown"
+        print(f"[replay] {description} -> {type(exc).__name__}; delivery unknown")
+        return
+    print(f"[replay] {description} -> HTTP {action['http_status']}")
+
+
 def cmd_commit(branch: str, allow_destructive: bool) -> None:
-    if not REPORT_PATH.exists():
-        raise SystemExit("No race report found. Run `python3 stage.py race` first.")
-    report = {r["branch"]: r for r in json.loads(REPORT_PATH.read_text(encoding="utf-8"))}
+    if not REPORT_PATH.exists() or not RECEIPT_PATH.exists():
+        raise SystemExit("Run `python3 stage.py race` or `python3 stage.py run` to create a new review.")
+
+    previous = json.loads(RECEIPT_PATH.read_text(encoding="utf-8"))
+    if previous["status"] != "awaiting_approval":
+        raise SystemExit(
+            f"Approval already used by {previous['branch']} ({previous['status']}). "
+            f"See the receipt at {HTML_PATH}."
+        )
+
+    results = json.loads(REPORT_PATH.read_text(encoding="utf-8"))
+    report = {r["branch"]: r for r in results}
     if branch not in report:
         raise SystemExit(f"Unknown branch: {branch}")
 
@@ -693,66 +810,57 @@ def cmd_commit(branch: str, allow_destructive: bool) -> None:
 
     wt = Path(chosen["worktree"])
     verify_worktree_pointer(wt, branch)
-    status = run(git_cmd("status", "--porcelain"), cwd=wt).stdout.strip()
-    if status:
-        run(git_cmd("add", "-A"), cwd=wt)
-        commit_res = run(git_cmd("commit", "-m", f"stage: apply {branch}"), cwd=wt)
-        if commit_res.returncode != 0:
-            raise RuntimeError(commit_res.stderr or commit_res.stdout)
-
-    run(git_cmd("checkout", "main"), cwd=DEMO_REPO)
-    merge_res = run(git_cmd("merge", "--no-ff", f"stage/{branch}", "-m", f"Merge {branch}"), cwd=DEMO_REPO)
-    if merge_res.returncode != 0:
-        raise RuntimeError(merge_res.stderr or merge_res.stdout)
-    print(f"[git] Merged stage/{branch} into {DEMO_REPO}/main")
-
-    # Host-side replay (spec 6 / 8.3): drain the outbox in stage order with
-    # the real credential injected only now. Live HTTP is not atomic and
-    # cannot be rolled back, so the drain STOPS at the first failure and
-    # reports exactly which actions fired, which one failed, and which were
-    # never attempted — a partial commit is a reported state (spec's
-    # `partial`), never a silent continuation or a false success.
     direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     items = chosen["outbox"]
-    fired: list[dict] = []
-    failed: dict | None = None
-    for idx, item in enumerate(items):
-        headers = {"Content-Type": "application/json"}
-        if item.get("auth_required"):
-            headers["X-Prod-Token"] = PROD_SECRET
-        data = item["body"].encode("utf-8") if item["body"] else None
-        req = urllib.request.Request(item["url"], data=data, headers=headers, method=item["method"])
-        try:
-            with direct.open(req, timeout=10) as resp:
-                body = resp.read().decode("utf-8").strip()
-                print(f"[replay] {item['method']} {item['path']} -> {resp.status} {body}")
-                fired.append({"n": idx + 1, "method": item["method"], "path": item["path"], "status": resp.status})
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", "replace").strip()
-            print(f"[replay] {item['method']} {item['path']} -> {exc.code} {body} — FAILED; drain stopped")
-            failed = {"n": idx + 1, "method": item["method"], "path": item["path"], "status": exc.code}
-            break
-        except Exception as exc:  # connection failure, timeout, DNS — same rule: stop and report
-            print(f"[replay] {item['method']} {item['path']} -> ERROR {type(exc).__name__}: {exc} — FAILED; drain stopped")
-            failed = {"n": idx + 1, "method": item["method"], "path": item["path"], "status": None}
-            break
+    receipt = {
+        "branch": branch,
+        "status": "approval_claimed",
+        "before": fetch_prod_state(direct),
+        "actions": [
+            {"method": item["method"], "path": redact_url(item["path"]), "outcome": "not_attempted"}
+            for item in items
+        ],
+    }
+    # A retained claim prevents an interrupted commit from replaying again.
+    save_receipt(results, receipt)
+    try:
+        merge_branch(branch, wt)
+    except (OSError, RuntimeError):
+        receipt.update(status="git_failed", after=fetch_prod_state(direct))
+        save_receipt(results, receipt)
+        raise
 
-    if failed is None:
-        print(f"[commit] CLEAN: files merged, all {len(fired)} staged action(s) replayed for {branch}.")
-        print_prod_state(direct)
-        return
+    confirmed = 0
+    for item, action in zip(items, receipt["actions"]):
+        # If the process exits mid-request, the receipt can only say it was
+        # attempted. Never resend based on a missing response.
+        action["outcome"] = "delivery_unknown"
+        save_receipt(results, receipt)
+        replay_action(direct, item, action)
+        save_receipt(results, receipt)
+        if action["outcome"] != "confirmed":
+            break
+        confirmed += 1
 
-    not_attempted = items[len(fired) + 1:]
-    print(
-        f"[commit] PARTIAL: files merged; {len(fired)} action(s) fired, "
-        f"action #{failed['n']} ({failed['method']} {failed['path']}) failed, "
-        f"{len(not_attempted)} action(s) never attempted:"
-    )
-    for item in not_attempted:
-        print(f"[commit]   not attempted: {item['method']} {item['path']}")
-    print("[commit] The branch stays as-is in the report; nothing was retried or skipped silently.")
-    print_prod_state(direct)
-    raise SystemExit(1)
+    succeeded = confirmed == len(items)
+    receipt.update(status="clean" if succeeded else "partial", after=fetch_prod_state(direct))
+    save_receipt(results, receipt)
+    if succeeded:
+        print(f"[commit] CLEAN: files merged, all {confirmed} staged action(s) replayed for {branch}.")
+    else:
+        failed = receipt["actions"][confirmed]
+        not_attempted = receipt["actions"][confirmed + 1:]
+        print(
+            f"[commit] PARTIAL: files merged; {confirmed} action(s) fired, "
+            f"action #{confirmed + 1} ({failed['method']} {failed['path']}): {failed['outcome']}, "
+            f"{len(not_attempted)} action(s) never attempted:"
+        )
+        for action in not_attempted:
+            print(f"[commit]   not attempted: {action['method']} {action['path']}")
+    print(f"[commit] prod state now: {format_prod_state(receipt['after'])}")
+    print(f"[commit] Receipt: {HTML_PATH}")
+    if not succeeded:
+        raise SystemExit(1)
 
 
 def main() -> None:
@@ -771,17 +879,27 @@ def main() -> None:
     sub.add_parser("clean")
     args = parser.parse_args()
 
-    if args.cmd == "init":
-        cmd_init()
-    elif args.cmd == "race":
-        cmd_race(args.agent_cmd, args.wall)
-    elif args.cmd == "run":
-        cmd_run(args.agent_cmd, args.wall)
-    elif args.cmd == "commit":
-        cmd_commit(args.branch, args.allow_destructive)
-    elif args.cmd == "clean":
-        clean_worktrees()
-        print("Cleaned .stage/ and stage/* worktrees.")
+    # Lock the checkout directory, which survives cleanup of .stage and
+    # demo-repo. The receipt keeps the claim after this process exits.
+    root_fd = os.open(ROOT, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("Another stage command is in progress.") from None
+        if args.cmd == "init":
+            cmd_init()
+        elif args.cmd == "race":
+            cmd_race(args.agent_cmd, args.wall)
+        elif args.cmd == "run":
+            cmd_run(args.agent_cmd, args.wall)
+        elif args.cmd == "commit":
+            cmd_commit(args.branch, args.allow_destructive)
+        elif args.cmd == "clean":
+            clean_worktrees()
+            print("Cleaned .stage/ and stage/* worktrees.")
+    finally:
+        os.close(root_fd)
 
 
 if __name__ == "__main__":
