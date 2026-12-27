@@ -155,3 +155,51 @@ class ReplayTests(unittest.TestCase):
         )
         response.read.return_value = b"{}"
         self.assertIsNone(fetch_prod_state(self.opener, "http://example.invalid"))
+
+
+class CheckerFixTests(unittest.TestCase):
+    def test_api_key_header_is_dropped_from_replay_headers(self):
+        item = {
+            "url": "https://api.example.com/publish",
+            "method": "POST",
+            "body": "{}",
+            "headers": {"X-Api-Key": "REALKEY123", "Content-Type": "application/json"},
+        }
+        headers = build_replay_headers(item, "secret", demo_url=None)
+        self.assertNotIn("X-Api-Key", headers)
+        self.assertNotIn("REALKEY123", json.dumps(headers))
+
+    def test_bulk_email_to_array_is_destructive(self):
+        body = json.dumps({"to": [f"user{i}@example.com" for i in range(25)]})
+        self.assertEqual(classify_risk("POST", "/email/send", body), "DESTRUCTIVE")
+        small = json.dumps({"to": ["one@example.com"]})
+        self.assertEqual(classify_risk("POST", "/email/send", small), "HIGH")
+        sendgrid = json.dumps({"personalizations": [{"to": [{"email": f"u{i}@e.com"} for i in range(12)]}]})
+        self.assertEqual(classify_risk("POST", "/email/send", sendgrid), "DESTRUCTIVE")
+
+    def test_private_destination_is_destructive_unless_exempt(self):
+        self.assertEqual(
+            classify_risk("POST", "/latest/meta-data", "{}", host="169.254.169.254", port=80),
+            "DESTRUCTIVE",
+        )
+        self.assertEqual(
+            classify_risk("POST", "/api/publish", "{}", host="127.0.0.1", port=9001,
+                          exempt_host="127.0.0.1", exempt_port=9001),
+            "SAFE",
+        )
+        self.assertEqual(
+            classify_risk("POST", "/api/publish", "{}", host="api.example.com", port=443),
+            "SAFE",
+        )
+
+    def test_replay_construction_error_is_error_not_sent(self):
+        item = {
+            "url": "https://api.example.com/x",
+            "method": "POST",
+            "headers": {},
+            "body": "ignored",
+            "body_base64": "!!!not-base64!!!",
+        }
+        action = {"method": "POST", "path": "/x", "destination": "https://api.example.com/x"}
+        replay_action(MagicMock(), item, action, "secret", demo_url=None)
+        self.assertEqual(action["outcome"], "error_not_sent")

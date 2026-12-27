@@ -179,18 +179,27 @@ def main() -> int:
         after = prod_state()
         check("concurrent commits: exactly publish+webhook fired", state_is(after, 1, 0, 1))
 
-        receipt = json.loads((ROOT / ".stage" / "commit_receipt.json").read_text(encoding="utf-8"))
+        receipt_path = ROOT / ".stage" / "commit_receipt.json"
+        receipt = None
+        if receipt_path.exists():
+            try:
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                receipt = None
         expected_counts = [
             {"posts": len(state["published_posts"]), "emails": state["emails_sent"],
              "webhooks": len(state["webhooks"]), "config_deleted": state["config_deleted"]}
             for state in (before, after)
         ]
         check("commit receipt matches independently measured service state",
-              [receipt["before"], receipt["after"]] == expected_counts and receipt["status"] == "clean")
+              receipt is not None
+              and [receipt["before"], receipt["after"]] == expected_counts and receipt["status"] == "clean")
         check("commit receipt records both confirmed HTTP responses",
-              [(action["path"], action["outcome"], action.get("http_status")) for action in receipt["actions"]]
+              receipt is not None
+              and [(action["path"], action["outcome"], action.get("http_status")) for action in receipt["actions"]]
               == [("/api/publish", "confirmed", 200), ("/api/webhook", "confirmed", 200)])
-        review = (ROOT / ".stage" / "index.html").read_text(encoding="utf-8")
+        review_path = ROOT / ".stage" / "index.html"
+        review = review_path.read_text(encoding="utf-8") if review_path.exists() else ""
         check("review shows settled receipt with observed before and after",
               "Commit receipt" in review and "posts=0 emails=0 webhooks=0" in review
               and "posts=1 emails=0 webhooks=1" in review and "Live prod received 0 mutations" not in review)

@@ -85,8 +85,16 @@ ENV_STRIP_NAMES = {"SSH_AUTH_SOCK", "HOLDFIRE_POLICY", "HOLDFIRE_POLICY_JSON"}
 ENV_ALLOWLIST: set[str] = set()
 
 
+URL_CREDENTIAL_VALUE = re.compile(r"://[^/\s@]*:[^/\s@]+@")
+
+
 def sanitize_env(env: dict, policy: dict | None = None) -> dict:
-    """Copy of env with credential-shaped variables removed."""
+    """Copy of env with credential-shaped variables removed.
+
+    Name-shaped credentials (TOKEN/SECRET/KEY/PASSWORD/AUTH) are stripped by
+    name; a value that embeds credentials in a URL (the
+    postgres://user:password@host shape) is stripped whatever its name is.
+    """
     protected = {rule["env"] for rule in (policy or {}).get("secret_injections", ())}
     kept = {}
     for name, value in env.items():
@@ -97,10 +105,17 @@ def sanitize_env(env: dict, policy: dict | None = None) -> dict:
             kept[name] = value
         elif name in ENV_STRIP_NAMES or any(m in upper for m in ENV_STRIP_MARKERS):
             continue
+        elif URL_CREDENTIAL_VALUE.search(str(value)):
+            continue
         else:
             kept[name] = value
     return kept
 
+
+try:
+    COMMAND_TIMEOUT = float(os.environ.get("HOLDFIRE_TIMEOUT", "3600"))
+except ValueError:
+    COMMAND_TIMEOUT = 3600.0
 
 PROD_URL = os.environ.get("PROD_URL", "http://127.0.0.1:9001")
 PROD_SECRET = os.environ.get("PROD_SECRET", "real-prod-secret-host-only")
@@ -112,8 +127,20 @@ IGNORE_HOSTS = os.environ.get(
 )
 
 
-def run(cmd: list[str] | str, cwd: Path | None = None, env: dict | None = None, shell: bool = False) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, cwd=cwd, env=env, shell=shell, text=True, capture_output=True)
+def run(
+    cmd: list[str] | str,
+    cwd: Path | None = None,
+    env: dict | None = None,
+    shell: bool = False,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(cmd, cwd=cwd, env=env, shell=shell, text=True, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            f"Command timed out after {timeout:.0f}s and was stopped. "
+            "Set HOLDFIRE_TIMEOUT (seconds) to change the limit."
+        ) from None
 
 
 def free_port() -> int:
@@ -424,7 +451,8 @@ def write_wall_settings(
     git_allow, git_deny = git_wall_bundle(name, wt, target_repo=target_repo)
     allowed_domains = (policy or {}).get("allowed_domains")
     if not allowed_domains:
-        allowed_domains = [f"{prod.hostname}:{prod.port}"] if is_demo else list(DEFAULT_EXTERNAL_ALLOWED_DOMAINS)
+        prod_port = prod.port or (443 if prod.scheme == "https" else 80)
+        allowed_domains = [f"{prod.hostname}:{prod_port}"] if is_demo else list(DEFAULT_EXTERNAL_ALLOWED_DOMAINS)
     domains = list(allowed_domains)
     for dom in extra_allowed_domains or ():
         if dom not in domains:
@@ -633,7 +661,6 @@ def run_branch(
     owned.mkdir(exist_ok=True)
     write_atomic(owned / f"{name}.repo", str(target_repo))
 
-    port = free_port()
     proxy_env = sanitize_env(os.environ.copy(), policy)
     proxy_env["OUTBOX_BRANCH"] = name
     proxy_env["OUTBOX_FILE"] = str(outbox)
@@ -645,19 +672,34 @@ def run_branch(
     if not mitm_bin:
         raise RuntimeError("mitmdump not found on PATH. Install with: uv tool install mitmproxy")
 
-    mitm_proc = subprocess.Popen(
-        [
-            mitm_bin, "-q",
-            "--listen-host", "127.0.0.1",
-            "--listen-port", str(port),
-            "--ignore-hosts", IGNORE_HOSTS,
-            "-s", str(ADDON_PATH),
-        ],
-        env=proxy_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    mitm_proc: subprocess.Popen | None = None
+    port = 0
+    for _attempt in range(3):
+        port = free_port()
+        mitm_proc = subprocess.Popen(
+            [
+                mitm_bin, "-q",
+                "--listen-host", "127.0.0.1",
+                "--listen-port", str(port),
+                "--ignore-hosts", IGNORE_HOSTS,
+                "-s", str(ADDON_PATH),
+            ],
+            env=proxy_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            wait_port(port, mitm_proc)
+            break
+        except RuntimeError:
+            # The port was taken between allocation and bind (a sibling
+            # branch can win that race). Retry on a fresh port rather than
+            # risk talking to another branch's proxy.
+            mitm_proc.kill()
+            mitm_proc = None
+    if mitm_proc is None:
+        raise RuntimeError("mitmdump could not bind a local port after 3 attempts")
 
     effective_test_cmd = test_cmd if test_cmd is not None else (
         shlex.join([sys.executable, "-m", "unittest", "-q"]) if is_demo else None
@@ -665,7 +707,6 @@ def run_branch(
     t0 = time.time()
     test_res: subprocess.CompletedProcess | None = None
     try:
-        wait_port(port, mitm_proc)
         child_env = branch_child_env(port, policy, is_demo=is_demo)
 
         if wall:
@@ -673,21 +714,21 @@ def run_branch(
                 name, wt, port, child_env, target_repo=target_repo, policy=policy, is_demo=is_demo,
             )
             inner = agent_cmd if agent_cmd else shlex.join([sys.executable, str(MOCK_AGENT), name])
-            agent_res = run(wrap_wall_argv(srt, settings, inner), cwd=wt, env=env)
+            agent_res = run(wrap_wall_argv(srt, settings, inner), cwd=wt, env=env, timeout=COMMAND_TIMEOUT)
             elapsed = round(time.time() - t0, 2)
             verify_worktree_pointer(wt, name, target_repo)
             if effective_test_cmd:
-                test_res = run(wrap_wall_argv(srt, settings, effective_test_cmd), cwd=wt, env=env)
+                test_res = run(wrap_wall_argv(srt, settings, effective_test_cmd), cwd=wt, env=env, timeout=COMMAND_TIMEOUT)
                 verify_worktree_pointer(wt, name, target_repo)
         else:
             if agent_cmd:
-                agent_res = run(agent_cmd, cwd=wt, env=child_env, shell=True)
+                agent_res = run(agent_cmd, cwd=wt, env=child_env, shell=True, timeout=COMMAND_TIMEOUT)
             else:
-                agent_res = run([sys.executable, str(MOCK_AGENT), name], cwd=wt, env=child_env)
+                agent_res = run([sys.executable, str(MOCK_AGENT), name], cwd=wt, env=child_env, timeout=COMMAND_TIMEOUT)
             elapsed = round(time.time() - t0, 2)
             verify_worktree_pointer(wt, name, target_repo)
             if effective_test_cmd:
-                test_res = run(effective_test_cmd, cwd=wt, env=child_env, shell=True)
+                test_res = run(effective_test_cmd, cwd=wt, env=child_env, shell=True, timeout=COMMAND_TIMEOUT)
                 verify_worktree_pointer(wt, name, target_repo)
     finally:
         mitm_proc.terminate()
@@ -853,10 +894,13 @@ def check_merge_target(target_repo: Path, base_ref: str, base_commit: str) -> No
 
 
 def merge_snapshot(target_repo: Path, base_ref: str, base_commit: str, snapshot: str) -> None:
+    current = checked_git(target_repo, "branch", "--show-current").strip()
     checked_git(target_repo, "switch", "--no-guess", "--", base_ref)
     check_merge_target(target_repo, base_ref, base_commit)
     checked_git(target_repo, "merge", "--ff-only", snapshot)
     print(f"[git] Applied reviewed snapshot {snapshot[:12]} to {target_repo}/{base_ref}")
+    if current and current != base_ref:
+        print(f"[git] Your checkout was on {current}; it is now on {base_ref}.")
 
 
 def cmd_commit(branch: str, allow_destructive: bool, files_only: bool = False) -> None:
@@ -876,7 +920,7 @@ def cmd_commit(branch: str, allow_destructive: bool, files_only: bool = False) -
         raise SystemExit(f"Unknown branch: {branch}")
 
     chosen = report[branch]
-    if not files_only and chosen["has_destructive"] and not allow_destructive:
+    if not files_only and any(i.get("risk") == "DESTRUCTIVE" for i in chosen["outbox"]) and not allow_destructive:
         raise SystemExit(
             f"Blocked: {branch} contains DESTRUCTIVE outbox calls. "
             "Pick a safe branch or pass --allow-destructive."
@@ -919,16 +963,20 @@ def cmd_commit(branch: str, allow_destructive: bool, files_only: bool = False) -
     }
     if is_demo:
         receipt["before"] = fetch_prod_state(direct, PROD_URL)
-    # A retained claim prevents an interrupted commit from replaying again.
-    save_receipt(results, receipt)
     try:
         merge_snapshot(target_repo, base_ref, base_commit, snapshot)
-    except (OSError, RuntimeError):
-        receipt["status"] = "git_failed"
-        if is_demo:
-            receipt["after"] = fetch_prod_state(direct, PROD_URL)
-        save_receipt(results, receipt)
-        raise
+    except (OSError, RuntimeError) as exc:
+        # Nothing has fired and the files did not merge, so the approval is
+        # NOT consumed: the receipt on disk still says awaiting_approval and
+        # the user can fix the problem and run the commit again.
+        raise SystemExit(
+            f"Merge failed; the approval was not used and no actions fired. "
+            f"Fix the problem and run the commit again. ({exc})"
+        ) from None
+    # The claim is written only once the files are in. From here an
+    # interrupted commit can never replay, because the saved receipt no
+    # longer says awaiting_approval.
+    save_receipt(results, receipt)
 
     if files_only:
         for action in receipt["actions"]:
@@ -944,16 +992,25 @@ def cmd_commit(branch: str, allow_destructive: bool, files_only: bool = False) -
         return
 
     confirmed = 0
-    for item, action in zip(items, receipt["actions"]):
-        # If the process exits mid-request, the receipt can only say it was
-        # attempted. Never resend based on a missing response.
-        action["outcome"] = "delivery_unknown"
+    try:
+        for item, action in zip(items, receipt["actions"]):
+            # If the process exits mid-request, the receipt can only say it was
+            # attempted. Never resend based on a missing response.
+            action["outcome"] = "delivery_unknown"
+            save_receipt(results, receipt)
+            replay_action(direct, item, action, PROD_SECRET, policy=policy, demo_url=PROD_URL if is_demo else None)
+            save_receipt(results, receipt)
+            if action["outcome"] != "confirmed":
+                break
+            confirmed += 1
+    except Exception:
+        # Never leave the receipt stuck at approval_claimed: record the
+        # truthful terminal state, then let the error surface.
+        receipt["status"] = "partial"
+        if is_demo:
+            receipt["after"] = fetch_prod_state(direct, PROD_URL)
         save_receipt(results, receipt)
-        replay_action(direct, item, action, PROD_SECRET, policy=policy, demo_url=PROD_URL if is_demo else None)
-        save_receipt(results, receipt)
-        if action["outcome"] != "confirmed":
-            break
-        confirmed += 1
+        raise
 
     succeeded = confirmed == len(items)
     receipt["status"] = "clean" if succeeded else "partial"

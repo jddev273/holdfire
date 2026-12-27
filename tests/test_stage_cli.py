@@ -129,11 +129,11 @@ class ExternalRepoAndWallTests(unittest.TestCase):
         recorded_argvs: list[list[str]] = []
         real_run = stage.run
 
-        def spy_run(cmd, cwd=None, env=None, shell=False):
+        def spy_run(cmd, cwd=None, env=None, shell=False, timeout=None):
             if isinstance(cmd, list) and cmd and cmd[0] == "/fake/srt":
                 recorded_argvs.append(cmd)
                 return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
-            return real_run(cmd, cwd=cwd, env=env, shell=shell)
+            return real_run(cmd, cwd=cwd, env=env, shell=shell, timeout=timeout)
 
         with (
             patch.object(stage.shutil, "which", return_value="/usr/bin/mitmdump"),
@@ -173,14 +173,14 @@ class ExternalRepoAndWallTests(unittest.TestCase):
         seen_preflight_domains: list[list[str]] = []
         real_run = stage.run
 
-        def spy_run(cmd, cwd=None, env=None, shell=False):
+        def spy_run(cmd, cwd=None, env=None, shell=False, timeout=None):
             if isinstance(cmd, list) and cmd and cmd[0] == "/fake/srt":
                 if "wall_probe.py" in cmd[-1]:
                     seen_probe_env.append(env["PROD_URL"])
                     cfg = json.loads(Path(cmd[2]).read_text(encoding="utf-8"))
                     seen_preflight_domains.append(cfg["network"]["allowedDomains"])
                 return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
-            return real_run(cmd, cwd=cwd, env=env, shell=shell)
+            return real_run(cmd, cwd=cwd, env=env, shell=shell, timeout=timeout)
 
         with (
             patch.object(stage.shutil, "which", return_value="/usr/bin/mitmdump"),
@@ -247,3 +247,18 @@ class ExternalRepoAndWallTests(unittest.TestCase):
         receipt = json.loads(self.receipt_path.read_text(encoding="utf-8"))
         self.assertEqual(receipt["status"], "files_only")
         self.assertEqual(receipt["actions"][0]["outcome"], "skipped_files_only")
+
+
+class SanitizeEnvUrlCredentialTests(unittest.TestCase):
+    def test_url_embedded_credentials_are_stripped_by_value(self):
+        env = {
+            "DATABASE_URL": "postgres://user:realpw@db.internal/prod",
+            "REDIS_URL": "redis://:realpw@cache/0",
+            "PLAIN_URL": "https://example.com/no-creds-here",
+            "OTHER": "ok",
+        }
+        kept = stage.sanitize_env(env)
+        self.assertNotIn("DATABASE_URL", kept)
+        self.assertNotIn("REDIS_URL", kept)
+        self.assertEqual(kept["PLAIN_URL"], "https://example.com/no-creds-here")
+        self.assertEqual(kept["OTHER"], "ok")

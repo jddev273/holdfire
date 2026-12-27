@@ -13,6 +13,7 @@ from stage_http import (
     PLACEHOLDER_VALUE,
     SENSITIVE_HEADERS,
     classify_risk,
+    is_sensitive_header,
     load_policy,
     redact_url,
 )
@@ -30,6 +31,11 @@ class OutboxAddon:
         self.reads_path.parent.mkdir(parents=True, exist_ok=True)
         policy_json = os.environ.get("HOLDFIRE_POLICY_JSON")
         self.policy = json.loads(policy_json) if policy_json is not None else load_policy()
+        from urllib.parse import urlparse
+
+        prod = urlparse(os.environ.get("PROD_URL", "http://127.0.0.1:9001"))
+        self.prod_host = prod.hostname or ""
+        self.prod_port = prod.port
         self.sensitive_headers = SENSITIVE_HEADERS | {
             rule["header"].lower() for rule in self.policy.get("secret_injections", ())
         }
@@ -44,11 +50,15 @@ class OutboxAddon:
         body_text = flow.request.get_text(strict=False) or ""
 
         self.seq += 1
-        risk = classify_risk(method, flow.request.path, body_text, self.policy)
-        sensitive_names = [k for k in flow.request.headers.keys() if k.lower() in self.sensitive_headers]
+        risk = classify_risk(
+            method, flow.request.path, body_text, self.policy,
+            host=flow.request.host, port=flow.request.port,
+            exempt_host=self.prod_host, exempt_port=self.prod_port,
+        )
+        sensitive_names = [k for k in flow.request.headers.keys() if is_sensitive_header(k, self.sensitive_headers)]
         auth_required = any(k.lower() in {"x-prod-token", "authorization"} for k in sensitive_names)
         clean_headers = {
-            k: (PLACEHOLDER_VALUE if k.lower() in self.sensitive_headers else v)
+            k: (PLACEHOLDER_VALUE if is_sensitive_header(k, self.sensitive_headers) else v)
             for k, v in flow.request.headers.items()
         }
 
@@ -100,7 +110,7 @@ class OutboxAddon:
 
         self.read_seq += 1
         clean_headers = {
-            k: (PLACEHOLDER_VALUE if k.lower() in self.sensitive_headers else v)
+            k: (PLACEHOLDER_VALUE if is_sensitive_header(k, self.sensitive_headers) else v)
             for k, v in flow.request.headers.items()
         }
         entry = {

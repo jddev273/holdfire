@@ -19,7 +19,34 @@ REDACT_PARAMS = {
     "auth", "signature", "sig", "session", "access_token", "id_token",
 }
 
-SENSITIVE_HEADERS = {"authorization", "x-prod-token", "cookie", "proxy-authorization"}
+SENSITIVE_HEADERS = {
+    "authorization", "x-prod-token", "cookie", "proxy-authorization",
+    "x-api-key", "api-key", "apikey", "x-auth-token", "x-access-token",
+    "x-session-token", "x-amz-security-token", "x-goog-api-key",
+}
+
+
+def is_sensitive_header(name: str, extra=()) -> bool:
+    """True for headers whose values must never be stored or replayed verbatim.
+
+    The exact list above plus a shape rule: any header name carrying
+    "token", "secret", or "api-key"/"apikey" is treated as a credential.
+    """
+    lower = name.lower()
+    if lower in SENSITIVE_HEADERS or lower in {str(e).lower() for e in extra}:
+        return True
+    return "token" in lower or "secret" in lower or "api-key" in lower or "apikey" in lower
+
+
+def is_private_ip(host: str) -> bool:
+    """True when host is an IP literal in a loopback, private, or link-local range."""
+    import ipaddress
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
 SKIP_REPLAY_HEADERS = {
     "host", "content-length", "connection", "transfer-encoding",
     "accept-encoding", "proxy-connection", "keep-alive", "te", "trailer", "upgrade",
@@ -65,7 +92,42 @@ class NoReplayRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def classify_risk(method: str, path: str, body_text: str, policy: Mapping | None = None) -> str:
+def _recipient_count(data: dict) -> int:
+    """Count recipients across the body shapes real mail APIs accept."""
+    def count(value) -> int:
+        if value is None:
+            return 0
+        if isinstance(value, (list, tuple)):
+            return len(value)
+        return 1
+
+    total = 0
+    recipients = data.get("recipients")
+    if isinstance(recipients, (int, float)) and not isinstance(recipients, bool):
+        total += int(recipients)
+    else:
+        total += count(recipients)
+    for key in ("to", "cc", "bcc"):
+        total += count(data.get(key))
+    personalizations = data.get("personalizations")
+    if isinstance(personalizations, list):
+        for entry in personalizations:
+            if isinstance(entry, dict):
+                total += count(entry.get("to")) + count(entry.get("cc")) + count(entry.get("bcc"))
+    return total
+
+
+def classify_risk(
+    method: str,
+    path: str,
+    body_text: str,
+    policy: Mapping | None = None,
+    *,
+    host: str = "",
+    port: int | None = None,
+    exempt_host: str = "",
+    exempt_port: int | None = None,
+) -> str:
     """Classify an outbound mutation using built-in defaults plus optional policy rules."""
     upper = method.upper()
     policy = policy or {}
@@ -75,10 +137,14 @@ def classify_risk(method: str, path: str, body_text: str, policy: Mapping | None
     for pattern in policy.get("destructive_paths", ()):
         if pattern in path or fnmatch.fnmatch(path, pattern):
             return "DESTRUCTIVE"
+    if host and is_private_ip(host) and not (host == exempt_host and (exempt_port is None or port == exempt_port)):
+        # A staged call to a loopback, private, or link-local address replays
+        # from the host's network position at commit. Gate it like a delete.
+        return "DESTRUCTIVE"
     if "/email/send" in path:
         try:
             data = json.loads(body_text or "{}")
-            if not isinstance(data, dict) or int(data.get("recipients", 1)) > 10:
+            if not isinstance(data, dict) or _recipient_count(data) > 10:
                 return "DESTRUCTIVE"
         except (ValueError, TypeError):
             return "DESTRUCTIVE"
@@ -149,7 +215,7 @@ def build_replay_headers(
     has_content_type = False
     for key, value in (item.get("headers") or {}).items():
         lower = key.lower()
-        if lower in (SKIP_REPLAY_HEADERS | sensitive | connection_headers):
+        if lower in SKIP_REPLAY_HEADERS or lower in connection_headers or is_sensitive_header(key, sensitive):
             continue
         if value == PLACEHOLDER_VALUE:
             continue
@@ -204,10 +270,17 @@ def replay_action(
     *,
     demo_url: str | None = "http://127.0.0.1:9001",
 ) -> None:
-    headers = build_replay_headers(item, prod_secret, policy=policy, env=env, demo_url=demo_url)
-    data = replay_body(item)
-    req = urllib.request.Request(item["url"], data=data, headers=headers, method=item["method"])
     description = f"{action['method']} {action.get('destination', action['path'])}"
+    try:
+        headers = build_replay_headers(item, prod_secret, policy=policy, env=env, demo_url=demo_url)
+        data = replay_body(item)
+    except (ValueError, TypeError) as exc:
+        # Construction failed before any bytes were sent. That is not
+        # "delivery unknown"; nothing left the host.
+        action.update(outcome="error_not_sent", error=f"{type(exc).__name__}: {exc}")
+        print(f"[replay] {description} -> not sent ({type(exc).__name__})")
+        return
+    req = urllib.request.Request(item["url"], data=data, headers=headers, method=item["method"])
     try:
         with direct.open(req, timeout=10) as resp:
             action.update(outcome="confirmed", http_status=resp.status)

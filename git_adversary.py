@@ -146,6 +146,12 @@ def main() -> int:
     shutil.rmtree(nested, ignore_errors=True)
 
     # --- (d) repointed worktree pointer -------------------------------------
+    # (a) consumed the race's single-use approval, and cmd_commit checks the
+    # receipt status before the pointer, so (d) needs a fresh race to ever
+    # reach the pointer check it asserts on.
+    res = stage_py("race")
+    verdict("(d setup) fresh race so the pointer check is reachable", res.returncode == 0,
+            f"race rc={res.returncode}")
     script_d, marker_d = canary_script("d")
     fake = FIXDIR / "fake-repo"
     if fake.exists():
