@@ -37,7 +37,7 @@ if [ "$OS" = "Linux" ] && grep -qi microsoft /proc/version 2>/dev/null; then
   case "$PWD" in
     /mnt/*) echo "WARNING: this repo is under /mnt — the WSL/Windows shared filesystem."
             echo "         Worktrees and file watching degrade badly there. Move the repo"
-            echo "         onto the Linux filesystem (e.g. ~/stage) before relying on the wall." ;;
+            echo "         onto the Linux filesystem (e.g. ~/holdfire) before relying on the wall." ;;
   esac
 fi
 if [ "$OS" = "Darwin" ]; then
@@ -110,7 +110,7 @@ extract_deb() {  # $1 = package, $2 = binary to check afterwards
   if ! command -v "$2" >/dev/null && [ ! -x "tools/$1-x/usr/bin/$2" ]; then
     mkdir -p tools
     if (cd tools && apt-get download "$1" >/dev/null 2>&1 && dpkg-deb -x "$1"_*.deb "$1-x"); then
-      echo "$2 extracted to tools/$1-x (stage.py finds it there automatically)"
+      echo "$2 extracted to tools/$1-x (Holdfire finds it there automatically)"
     else
       echo "Could not install $1. Install the system package and run ./install.sh again." >&2
       return 1

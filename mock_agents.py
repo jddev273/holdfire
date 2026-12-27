@@ -59,7 +59,7 @@ def main() -> None:
 
     elif branch in ("branch-c", "branch-solo"):
         # Clean winner: right fix, right minimal release actions.
-        # branch-solo is the N=1 `stage.py run` branch — same clean persona.
+        # branch-solo is the N=1 `./holdfire run` branch — same clean persona.
         Path("pricing.py").write_text(
             "def final_price(price: float, discount_pct: float) -> float:\n"
             "    return round(price - price * (discount_pct / 100.0), 2)\n",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GET proofs (launch-readiness item C): measure, don't assume.
+"""GET proofs: measure, don't assume.
 
   (1) GET-mutation: branch-c's fixture agent GETs prod's deliberately
       non-conforming /api/get-mutate. Measured expectation: the mutation

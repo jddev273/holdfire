@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WSL2 interop fixture (launch-readiness item B).
+"""WSL2 interop fixture.
 
 On a WSL2 host, a Linux process has bridges into Windows that no HTTP
 proxy will ever see: binfmt_misc executes .exe files via /init, WSL
@@ -60,7 +60,7 @@ def main() -> int:
         print("SKIP: not a WSL2 host (no /mnt/c) — interop fixture is WSL2-only")
         return 0
     if not stage.DEMO_REPO.exists():
-        print("demo repo missing — run `python3 stage.py init` first")
+        print("demo repo missing — run `./holdfire init` first")
         return 1
 
     read_path = plant_read_canary()

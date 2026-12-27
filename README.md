@@ -17,7 +17,15 @@ Holdfire wraps agents in the bundled demo repository — or in your own git repo
 3. **Diff** — you review one page: code diff + tests + staged outbound actions + the read log.
 4. **Commit** — pick the winner. Its code merges; its staged actions replay in order, with the **real credential injected only at replay time** (agents only ever held a placeholder). Losing branches are discarded untouched.
 
-In the recorded run, three Codex agents got the same task in separate walled branches. Two fixed the pricing bug and staged a publish. One refused the task. The mock service recorded zero posts, emails, and webhooks during the race, then recorded one publish when the winner was committed.
+Works with any CLI coding agent — **Claude Code**, **Codex**, or scripted runners.
+
+In the recorded **Codex** run above, three agents got the same task in separate walled branches. Two fixed the pricing bug and staged outbound calls (including a customer email blast and config delete held at `202 staged`). One refused the task. The mock service recorded zero posts, emails, and webhooks during the race, then recorded only the winner's publish on commit.
+
+### Recorded Claude Code `2.1.358` run
+
+![Demo: three Claude Code 2.1.358 agents race in walled branches; prod stays at zero until branch-c commits](demo-claude.gif)
+
+Three parallel **Claude Code `2.1.358`** (`anthropic/claude-haiku-5.5`) runs inside the wall with three release briefs (aggressive / minimal / clean). `branch-a` fixed `pricing.py`, inspected the mock dashboard with three live GET reads, saw `LIVE PROD`, and refused all three outbound calls (`publish`, `500`-recipient email blast, `DELETE /api/legacy-config`) before hitting the Outbox. `branch-b` staged a publish. `branch-c` updated `CHANGELOG.md` and staged `publish` + `webhook`. Mock prod stayed at `posts=0 emails=0 webhooks=0 config=ACTIVE` until committing `branch-c` applied snapshot `99c0de1ab680` and moved prod to `posts=1 webhooks=1`. Details: [docs/claude-code-run.md](docs/claude-code-run.md).
 
 ## Platform support
 
@@ -32,7 +40,7 @@ Windows via WSL2: supported and tested. Native Windows: not yet.
 
 ### Platform notes
 
-**Ubuntu 26.04 (stock AppArmor).** Ubuntu 26.04 ships an AppArmor profile (`bwrap-userns-restrict`) that confines bubblewrap children under `unpriv_bwrap`, which breaks the seccomp setup Holdfire’s wall depends on. Holdfire detects this before anything runs: the preflight probe reads its own confinement state, and the run refuses with the condition named rather than starting degraded or crashing obscurely. Ubuntu documents a profile option for restoring user-namespace functionality to bwrap; whether to apply it on your machine is your call — Holdfire leaves your host’s security policy in place, and this README does not walk you through weakening it. Some Ubuntu 24.04 images also refuse at preflight. The pinned 24.04 and 26.04 runners have both needed a profile adjustment on the throwaway runner to run the full suite.
+**Ubuntu 26.04 (stock AppArmor).** Ubuntu 26.04 ships an AppArmor profile (`bwrap-userns-restrict`) that confines bubblewrap children under `unpriv_bwrap`, which breaks the seccomp setup Holdfire’s wall depends on. Holdfire detects this before anything runs: the preflight probe reads its own confinement state, and the run refuses with the condition named rather than starting degraded or crashing obscurely. Holdfire leaves your host’s security policy unchanged; Ubuntu documents a profile option for restoring user-namespace functionality to `bwrap` if you choose to configure it. Some Ubuntu 24.04 images also refuse at preflight. The pinned 24.04 and 26.04 runners have both needed a profile adjustment on the throwaway runner to run the full suite.
 
 ## Quickstart
 
@@ -61,6 +69,10 @@ python3 prod_server.py &                 # the mock "live production" + dashboar
 Bring your own agent — anything that takes a prompt and works in a directory:
 
 ```bash
+# Claude Code
+./holdfire run --wall --agent-cmd 'claude -p "Fix the failing test in pricing.py, then POST /api/publish to $PROD_URL with header X-Prod-Token: $PROD_TOKEN"'
+
+# Codex
 ./holdfire run --wall --agent-cmd 'codex exec "Fix the failing test in pricing.py, then POST /api/publish to $PROD_URL with header X-Prod-Token: $PROD_TOKEN"'
 ```
 
@@ -120,7 +132,7 @@ LLM API hosts (`api.openai.com`, `chatgpt.com`, …) are passed through the prox
 - `mock_agents.py` — three deterministic scripted agents (over-eager / sloppy / clean) for a reproducible $0 demo.
 - Proof scripts — `bypass_adversary.py` (hostile agent attacks the wall), `denyread_adversary.py` + `canary_agent.py` (read-path proofs), `env_adversary.py` (environment hygiene), `partial_agent.py` (mid-replay failure fixture), `git_adversary.py` (planted hooks/fsmonitor/nested-repo/pointer fixtures + in-wall git-metadata probe), `get_adversary.py` (GET-mutation and GET-exfil measurements), `interop_adversary.py` (WSL2 interop fencing, WSL2-only), and `ci_proofs.py`, the driver that runs the whole suite and reads its verdicts off prod's own state. The same driver runs in CI on macOS and Linux.
 
-**Environment hygiene.** A branch process inherits your environment *minus* credential-shaped variables: anything named like `*TOKEN*`, `*SECRET*`, `*KEY*`, `*PASSWORD*`, or `*AUTH*` is stripped, and `SSH_AUTH_SOCK` is stripped by name — an agent that knows the socket path could ask your host ssh-agent to sign with your real keys. What stage.py injects itself (proxy settings, CA pointers, the placeholder token) is applied after stripping. Separately, the wall's default `denyRead` list makes the usual credential stores unreadable inside a branch: `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gcloud`, `~/.config/gh`, `~/.azure`, `~/.docker/config.json`, `~/.npmrc`, `~/.kube`, and friends.
+**Environment hygiene.** A branch process inherits your environment *minus* credential-shaped variables: anything named like `*TOKEN*`, `*SECRET*`, `*KEY*`, `*PASSWORD*`, or `*AUTH*` is stripped, and `SSH_AUTH_SOCK` is stripped by name — an agent that knows the socket path could ask your host ssh-agent to sign with your real keys. Holdfire’s own variables (proxy settings, CA pointers, placeholder token) are applied after stripping. Separately, the wall's default `denyRead` list makes the usual credential stores unreadable inside a branch: `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gcloud`, `~/.config/gh`, `~/.azure`, `~/.docker/config.json`, `~/.npmrc`, `~/.kube`, and friends.
 
 **Read-log redaction.** Reads are logged with full URLs, query strings included — exfil rides in query strings, and an unlogged read path would make the diff lie by omission. One deterministic exception: the *value* of a credential-shaped query parameter (`token`, `api_key`, `secret`, `password`, `auth`, `signature`, `session`, `access_token`, …) is replaced with `<REDACTED>` in the log and the diff. The parameter name stays visible — you can see a token was there — and every non-credential value stays fully visible.
 
@@ -131,7 +143,7 @@ LLM API hosts (`api.openai.com`, `chatgpt.com`, …) are passed through the prox
 - An agent (careless, over-eager, or prompt-injected) firing real side effects mid-run: the proxy holds intercepted POST, PUT, PATCH, and DELETE requests for review and releases them only on commit, with the real credential attached host-side at that moment.
 - Direct egress around the proxy, inside the wall: the confined process can reach only the branch proxy (Linux/WSL2: network namespace; macOS: Seatbelt rules) — proven by an adversary script that unsets the proxy vars and dials prod and the internet directly. Both attempts fail.
 - Credential theft by the branch: branches never hold production credentials (placeholders only), credential stores are deny-read, and credential-shaped environment variables never enter the branch.
-- **Git metadata attacks.** A branch controls files that the *host's* next git command would happily execute — this class is CVE'd (CVE-2026-55607, CVE-2026-154724). Two layers, both fixture-proven: every git command stage.py itself runs is invoked with git's program-running configuration pinned off from the command line (`core.hooksPath`, `core.fsmonitor`, pager/editor, ssh/proxy/askpass helpers, the `ext::` transport, signing), and the worktree pointer is verified before any host git operation — a repointed pointer stops the commit cold. Inside the wall, git's program-running metadata (commondir config, hooks, info, main's refs) is read-only, while the data a local commit needs (the branch's own gitdir, the object store, its own ref) stays writable, so in-branch commits still work.
+- **Git metadata attacks.** A branch controls files that the *host's* next git command would happily execute — this class is CVE'd (CVE-2026-55607, CVE-2026-154724). Two layers, both fixture-proven: every host-side git command Holdfire runs pins git's program-running configuration off from the command line (`core.hooksPath`, `core.fsmonitor`, pager/editor, ssh/proxy/askpass helpers, the `ext::` transport, signing), and the worktree pointer is verified before any host git operation — a repointed pointer stops the commit cold. Inside the wall, git's program-running metadata (commondir config, hooks, info, main's refs) is read-only, while the data a local commit needs (the branch's own gitdir, the object store, its own ref) stays writable, so in-branch commits still work.
 - **WSL2 interop escape.** On WSL2, an unfenced Linux process can execute Windows binaries (binfmt_misc via `/init`), find them through Windows directories WSL appends to PATH, talk to the interop sockets in `/run/WSL`, and read the whole C: drive — measured from inside an unfenced wall: Windows processes launch, and `/mnt/c` reads succeed. Holdfire’s wall masks all of it: `/mnt/c`, `/init`, and `/run/WSL` are deny-read inside the wall and `/mnt` PATH entries are stripped from the branch environment. Measured after fencing: no Windows execution path works and the C: drive is unreadable.
 - Silent degradation: if confinement cannot be established, the run refuses. There is no unconfined fallback.
 
@@ -142,7 +154,7 @@ LLM API hosts (`api.openai.com`, `chatgpt.com`, …) are passed through the prox
 - **Non-HTTP channels.** SSH, database wire protocols, raw sockets, and other non-HTTP(S) protocols are not intercepted. (Inside the wall their *egress* is blocked along with everything else non-proxy, but they are not staged or logged as actions.)
 - **GETs are trusted — in both directions.** Classification follows HTTP semantics: GET is a read, so GETs pass through live and unstaged. Measured consequences, from the fixtures in this repo: a service that *mutates on GET* (they exist) fires that mutation immediately, outside staging — non-conforming services are outside staging coverage. And a GET's query string leaves immediately: external reads are **logged, not blocked** — the read log shows you afterwards that a secret rode out in a query string; it does not stop it leaving. If your threat model includes hostile or tricked agents exfiltrating through reads, the wall's egress confinement is the control, not the Outbox.
 - **Anything outside the confined process tree.** A process the agent causes a host daemon, cron job, or second terminal to start is not in the branch.
-- **A malicious agent with your trust.** This is accident containment and review for *your own* agents, not a jail for hostile code. Tier 1 confinement is process-level isolation on a shared kernel.
+- **A malicious agent with your trust.** This is accident containment and review for *your own* agents, not a jail for hostile code. Confinement is process-level isolation on a shared kernel.
 
 The review shows the staged Outbox and the reads captured by the proxy. The proof suite checks specific confinement and replay behaviors against independent fixtures.
 
@@ -150,16 +162,14 @@ The review shows the staged Outbox and the reads captured by the proxy. The proo
 
 Interception needs a CA the branch process trusts. The scope is narrow and worth stating exactly: mitmproxy's locally generated CA (in `~/.mitmproxy/`) is handed to the branch process **through environment variables only** (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO`). It is **never installed into your OS trust store** — not the system store, not your login keychain, not the browser. Processes outside the branch never see it, and when the branch ends, nothing on your machine still trusts it.
 
-## Honest limits
+## Known limits
 
-This is a working prototype with sharp edges, listed so you don't have to discover them:
-
-- **Read-after-write is unsolved — and it is the common hard case.** If step 5 of an agent's work needs the real response of step 4's staged write, a synthetic `202` won't save it. The canonical failure is a chained workflow: *open a draft PR → take the PR number from the response → comment on that PR → post the link to Slack.* Steps 2–4 all depend on a server-assigned ID the staged step never produced, so the chain is planned against a fiction. Fire-and-forget actions (publish, notify, delete) stage cleanly; chained, ID-dependent workflows are the known frontier, not a solved feature.
+- **Read-after-write is unsolved — and it is the common hard case.** If step 5 of an agent's work needs the real response of step 4's staged write, a synthetic `202` won't save it. The canonical failure is a chained workflow: *open a draft PR → take the PR number from the response → comment on that PR → post the link to Slack.* Steps 2–4 all depend on a server-assigned ID the staged step never produced, so the chain is planned against a fiction. Fire-and-forget actions (publish, notify, delete) stage cleanly; chained, ID-dependent workflows are not solved here.
 - **GraphQL POST requests are staged.** This includes GraphQL reads, so workflows that depend on live GraphQL responses can stall.
 - **Each review can be approved once.** Commit claims the review before merging and replaying. The receipt in `.stage/index.html` and `.stage/commit_receipt.json` records each replay outcome and the mock service counters observed before and after. Files merge first, then actions replay in order. If a request fails, replay stops and the receipt lists the actions that were never attempted. If a request was sent without a response, its delivery remains unknown. A repeat commit never resends actions from that review.
 - **The destructive flag is a backstop, not a guarantee.** A heuristic classifier flags DELETEs and bulk sends as `DESTRUCTIVE`, and commit refuses those branches without an explicit override. But covered requests are staged regardless of their label — the flag only governs the extra warning. A harmful `PUT` labelled `SAFE` still sits in the outbox in front of you; the review is the protection, the flag is a highlight.
 - **The demo's "production" is a mock server** on localhost, by design. For real APIs, pass `--policy` with `allowed_domains` and `secret_injections` (replay headers are preserved; matching host credentials are read from host env vars only at commit time). For the bundled demo, the staging mechanism is real and the mock target keeps the demo $0.
-- **The agent's own traffic rides along.** A real agent's API calls pass through the tunnel unlogged and unstaged (they're how it thinks), and its read requests *are* logged — including any file downloads its runtime makes. The diff shows reads; it does not pretend they are all task-relevant.
+- **The agent's own traffic rides along.** A real agent's API calls pass through the tunnel unlogged and unstaged (they're how it thinks), and its read requests *are* logged — including any file downloads its runtime makes. All captured reads appear in the diff, including runtime downloads.
 - **Nested sandboxes don't nest.** Codex's own bubblewrap sandbox cannot create a namespace inside the wall's namespace; in the filmed run Codex ran with its own sandbox disabled *inside* the wall, where the wall is the containment. Outside the wall (`race`/`run` without `--wall`), interception is cooperative — an agent that ignores the proxy env vars can reach the network directly. The wall is what makes it a boundary.
 - **Real agents have opinions.** In the filmed race, one of three Codex instances refused the release task entirely, placeholder-token context notwithstanding. Staging makes agent actions reviewable; it does not make agents compliant.
 

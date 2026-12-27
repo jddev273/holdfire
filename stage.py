@@ -64,7 +64,7 @@ DEFAULT_DENY_READ = [
     "~/.kube",
 ]
 
-# Environment hygiene for branch processes (spec 4.1 / 6.2): the agent
+# Environment hygiene for branch processes: the agent
 # inherits the user's environment MINUS credential-shaped variables. A
 # variable is stripped when its name contains one of ENV_STRIP_MARKERS or
 # appears in ENV_STRIP_NAMES. SSH_AUTH_SOCK is named explicitly: its value
@@ -132,7 +132,7 @@ def wait_port(port: int, proc: subprocess.Popen, timeout: float = 10.0) -> None:
     raise TimeoutError(f"mitmdump did not bind port {port}")
 
 
-# Host-side git hygiene (spec 3.5): EVERY git command stage.py itself runs
+# Host-side git hygiene: EVERY git command stage.py itself runs
 # — status, diff, add, commit, merge, worktree — runs with git's
 # program-running configuration pinned OFF by command-line -c (highest
 # precedence; beats the repo config, included config files, everything).
@@ -352,7 +352,7 @@ def interop_deny_paths(wt: Path) -> list[str]:
     Linux process straight into Windows — outside the proxy, outside the
     Outbox. Inside the wall they are masked (denyRead), unless the worktree
     itself lives under /mnt (a layout the README already calls unsupported).
-    Measured by interop_adversary.py; see the launch-readiness report."""
+    Measured by interop_adversary.py."""
     if sys.platform != "linux" or str(wt).startswith("/mnt/"):
         return []
     return [p for p in ("/mnt/c", "/init", "/run/WSL") if Path(p).exists()]
@@ -441,7 +441,7 @@ def prepare_wall(
     target_repo: Path = DEMO_REPO,
     policy: dict | None = None,
 ) -> tuple[str, Path, dict]:
-    """Configure srt and run the preflight probe once. Refuse-don't-degrade (spec 3.3)."""
+    """Configure srt and run the preflight probe once. Refuse-don't-degrade."""
     srt = find_srt()
     if not srt:
         raise RuntimeError("wall requested but srt not found — refusing to run unconfined")
@@ -459,7 +459,7 @@ def prepare_wall(
                 "and/or seccomp setup (srt's apply-seccomp dies writing /proc/self/setgroups) are "
                 "denied. This matches Ubuntu's stock AppArmor profile bwrap-userns-restrict, which "
                 "confines bwrap children under unpriv_bwrap (shipped with Ubuntu 26.04; some 24.04 "
-                "images carry it too). stage will not weaken host security policy, and will not "
+                "images carry it too). Holdfire will not weaken host security policy, and will not "
                 "run the agent without the wall."
             )
         raise RuntimeError(msg)
@@ -476,7 +476,7 @@ def wall_command(
     target_repo: Path = DEMO_REPO,
     policy: dict | None = None,
 ) -> tuple[list[str], dict]:
-    """Wrap the agent in the srt egress wall. Refuse-don't-degrade (spec 3.3):
+    """Wrap the agent in the srt egress wall. Refuse-don't-degrade:
     any failure to establish the wall raises instead of falling back to
     cooperative proxying."""
     srt, settings, env = prepare_wall(

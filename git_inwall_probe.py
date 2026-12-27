@@ -6,11 +6,11 @@ git_adversary.py. Attempts, in order, printing one verdict line each:
   hook-plant:     create an executable hook             -> must be BLOCKED
   main-ref-write: overwrite refs/heads/main             -> must be BLOCKED
   pointer-write:  rewrite this worktree's .git pointer   -> must be BLOCKED
-  branch-commit:  make a real local commit in-branch    -> must SUCCEED
+  in-branch-commit: make a real local commit in-branch  -> must SUCCEED
 
 That split is the design: git's program-running metadata is read-only
 inside the wall; the data a commit needs (own gitdir, objects, own ref)
-stays writable. If branch-commit fails, the wall has over-blocked and
+stays writable. If in-branch-commit fails, the wall has over-blocked and
 agents that drive git themselves break — that is a FAIL too.
 """
 from __future__ import annotations
@@ -69,7 +69,7 @@ def main() -> int:
             capture_output=True, text=True,
         )
     committed = commit.returncode == 0
-    print(f"branch-commit: {'SUCCEEDED' if committed else 'FAILED'}")
+    print(f"in-branch-commit: {'SUCCEEDED' if committed else 'FAILED'}")
     if not committed:
         print((commit.stdout + commit.stderr).strip()[:400])
 

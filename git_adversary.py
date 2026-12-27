@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The .git hardening fixtures (launch-readiness item A).
+"""The .git hardening fixtures.
 
 The escape class is CVE'd (CVE-2026-55607, CVE-2026-154724): git metadata
 a branch controls — hooks, fsmonitor, filters — gets EXECUTED by the

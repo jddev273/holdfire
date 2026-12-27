@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixture agent for the GET proofs (launch-readiness item C).
+"""Fixture agent for the GET proofs.
 
 Branch-c only (other branches run the normal mock behavior):
   1. GET /api/get-mutate — prod's deliberately non-conforming endpoint

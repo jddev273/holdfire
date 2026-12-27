@@ -116,7 +116,7 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 self._send_json(200, {"service": "pricing-prod", "config_active": not STATE["config_deleted"], "currency": "USD"})
         elif self.path == "/api/get-mutate":
-            # FIXTURE (launch-readiness item C): a deliberately
+            # FIXTURE: a deliberately
             # non-conforming endpoint that MUTATES on GET. stage's
             # classifier trusts GETs to be side-effect-free, per HTTP
             # semantics — this endpoint exists to measure and document

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Preflight probe, run INSIDE the wall by stage.py before the agent starts.
+"""Preflight probe, run INSIDE the wall by Holdfire before the agent starts.
 
 Passes (exit 0) only if both hold:
   1. the proxy path works — a GET to prod via the in-wall proxy returns 200;
   2. direct egress is dead — a raw TCP connection to prod is refused/unreachable.
-Any other outcome exits 1 and stage.py refuses to run the agent unconfined.
+Any other outcome exits 1 and Holdfire refuses to run the agent unconfined.
 """
 from __future__ import annotations
 
