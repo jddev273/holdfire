@@ -1,0 +1,7 @@
+__pycache__/
+.stage/
+demo-repo/
+tools/
+*.cast
+evidence-*/
+canary-vault/

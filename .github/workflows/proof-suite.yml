@@ -1,0 +1,44 @@
+name: proof-suite
+
+# The full proof suite (ci_proofs.py) on both macOS architectures.
+# Verdicts come from the mock prod's own state, the read-log files, the
+# rendered diff, and adversary exit codes — never from stage.py self-report.
+# The same driver runs on WSL2/Linux as the dev-box regression.
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  macos:
+    name: macOS (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-13]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Start mock prod (install.sh's smoke race needs it live)
+        run: |
+          nohup python3 prod_server.py > prod.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -s http://127.0.0.1:9001/api/state > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          echo "prod did not come up"; cat prod.log; exit 1
+
+      - name: Stranger install test (fresh checkout, one command)
+        run: ./install.sh
+
+      - name: Put user-local tools on PATH for later steps
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Full proof suite
+        run: python3 ci_proofs.py

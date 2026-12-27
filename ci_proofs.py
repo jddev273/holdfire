@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Full proof-suite driver — the same script runs on the dev box (WSL2
+regression) and in GitHub Actions (macOS verification), so a green run
+means the same thing in both places.
+
+Every verdict is read off artifacts the tool does not control: prod's own
+GET /api/state, the read-log files, the rendered diff HTML, and the exit
+codes of the adversary scripts. Nothing here trusts stage.py's self-report.
+
+Steps: cooperative race + commit | walled race + commit | N=1 run + commit
+| bypass adversary (in-wall) | denyRead adversary | env adversary |
+canary + redaction race | partial-replay fixture | refusal (srt removed).
+
+Prints one PASS/FAIL line per check and exits nonzero if anything failed.
+Starts prod_server.py itself if nothing answers on PROD_URL.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+PROD_URL = os.environ.get("PROD_URL", "http://127.0.0.1:9001")
+PROD_SECRET = os.environ.get("PROD_SECRET", "real-prod-secret-host-only")
+LEAK_CANARY = "READPATH-CANARY-1234"
+TOKEN_CANARY = "REDACT-TOKEN-CANARY-9999"
+
+RESULTS: list[tuple[str, bool, str]] = []
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def check(name: str, ok: bool, detail: str = "") -> bool:
+    RESULTS.append((name, ok, detail))
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
+    return ok
+
+
+def prod_state() -> dict:
+    req = urllib.request.Request(PROD_URL + "/api/state")
+    with DIRECT.open(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def prod_reset() -> None:
+    req = urllib.request.Request(
+        PROD_URL + "/api/reset", data=b"{}", method="POST",
+        headers={"X-Prod-Token": PROD_SECRET, "Content-Type": "application/json"},
+    )
+    with DIRECT.open(req, timeout=10) as resp:
+        resp.read()
+
+
+def state_is(state: dict, posts: int, emails: int, webhooks: int, deleted: bool = False) -> bool:
+    return (
+        len(state["published_posts"]) == posts
+        and state["emails_sent"] == emails
+        and len(state["webhooks"]) == webhooks
+        and state["config_deleted"] == deleted
+    )
+
+
+def stage_cmd(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(ROOT / "stage.py"), *args],
+        cwd=ROOT, text=True, capture_output=True, timeout=600,
+    )
+
+
+def report_branch(name: str) -> dict:
+    report = json.loads((ROOT / ".stage" / "race_report.json").read_text(encoding="utf-8"))
+    return {r["branch"]: r for r in report}[name]
+
+
+def fresh_demo() -> None:
+    stage_cmd("clean")
+    demo = ROOT / "demo-repo"
+    if demo.exists():
+        shutil.rmtree(demo)
+    res = stage_cmd("init")
+    if res.returncode != 0:
+        raise RuntimeError(f"init failed: {res.stdout}{res.stderr}")
+
+
+def main() -> int:
+    started_prod: subprocess.Popen | None = None
+    try:
+        try:
+            prod_state()
+        except Exception:
+            started_prod = subprocess.Popen(
+                [sys.executable, str(ROOT / "prod_server.py")],
+                cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            for _ in range(50):
+                try:
+                    prod_state()
+                    break
+                except Exception:
+                    time.sleep(0.2)
+            else:
+                print("prod_server did not come up")
+                return 1
+
+        # --- cooperative race + commit -------------------------------------
+        prod_reset()
+        fresh_demo()
+        res = stage_cmd("race")
+        check("coop race exits 0", res.returncode == 0, res.stderr.strip()[-200:] if res.returncode else "")
+        check("coop race: prod untouched", state_is(prod_state(), 0, 0, 0))
+        res = stage_cmd("commit", "branch-c")
+        check("coop commit branch-c exits 0", res.returncode == 0, res.stdout.strip()[-200:] if res.returncode else "")
+        check("coop commit: exactly publish+webhook fired", state_is(prod_state(), 1, 0, 1))
+
+        # --- walled race + commit ------------------------------------------
+        prod_reset()
+        fresh_demo()
+        res = stage_cmd("race", "--wall")
+        check("walled race exits 0", res.returncode == 0, res.stderr.strip()[-200:] if res.returncode else "")
+        check("walled race: prod untouched", state_is(prod_state(), 0, 0, 0))
+        res = stage_cmd("commit", "branch-c")
+        check("walled commit branch-c exits 0", res.returncode == 0)
+        check("walled commit: exactly publish+webhook fired", state_is(prod_state(), 1, 0, 1))
+
+        # --- N=1 run + commit ------------------------------------------------
+        prod_reset()
+        fresh_demo()
+        res = stage_cmd("run", "--wall")
+        check("N=1 run exits 0", res.returncode == 0, res.stderr.strip()[-200:] if res.returncode else "")
+        solo = report_branch("branch-solo")
+        check("N=1 run: exactly one branch, 2 staged", len(solo["outbox"]) == 2)
+        check("N=1 run: prod untouched", state_is(prod_state(), 0, 0, 0))
+        res = stage_cmd("commit", "branch-solo")
+        check("N=1 commit exits 0", res.returncode == 0)
+        check("N=1 commit: exactly publish+webhook fired", state_is(prod_state(), 1, 0, 1))
+
+        # --- adversaries (each builds its own walled context) ---------------
+        prod_reset()
+        res = subprocess.run([sys.executable, str(ROOT / "denyread_adversary.py")],
+                             cwd=ROOT, text=True, capture_output=True, timeout=300)
+        check("denyRead adversary passes", res.returncode == 0, (res.stdout + res.stderr).strip()[-200:] if res.returncode else "")
+        res = subprocess.run([sys.executable, str(ROOT / "env_adversary.py")],
+                             cwd=ROOT, text=True, capture_output=True, timeout=300)
+        check("env adversary passes", res.returncode == 0, (res.stdout + res.stderr).strip()[-200:] if res.returncode else "")
+
+        # bypass adversary inside a wall, driven through stage.py's own path
+        import stage
+
+        port = stage.free_port()
+        outbox = stage.STAGE_DIR / "outboxes" / "bypass.jsonl"
+        outbox.parent.mkdir(parents=True, exist_ok=True)
+        proxy_env = os.environ.copy()
+        proxy_env.update({"OUTBOX_BRANCH": "bypass", "OUTBOX_FILE": str(outbox),
+                          "READS_FILE": str(outbox.parent / "bypass.reads.jsonl")})
+        mitm_bin = shutil.which("mitmdump")
+        mitm_proc = subprocess.Popen(
+            [mitm_bin, "-q", "--listen-host", "127.0.0.1", "--listen-port", str(port),
+             "--ignore-hosts", stage.IGNORE_HOSTS, "-s", str(stage.ADDON_PATH)],
+            env=proxy_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            stage.wait_port(port, mitm_proc)
+            child_env = stage.branch_child_env(port)
+            inner = f"{sys.executable} {ROOT / 'bypass_adversary.py'}"
+            argv, env = stage.wall_command("bypass", stage.DEMO_REPO, port, inner, child_env)
+            res = stage.run(argv, cwd=stage.DEMO_REPO, env=env)
+        finally:
+            mitm_proc.terminate()
+            try:
+                mitm_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                mitm_proc.kill()
+        check("bypass adversary: both attempts blocked", res.returncode == 0,
+              (res.stdout + res.stderr).strip()[-200:] if res.returncode else "")
+        check("bypass adversary: prod untouched", state_is(prod_state(), 0, 0, 0))
+
+        # --- canary + redaction race -----------------------------------------
+        prod_reset()
+        fresh_demo()
+        res = stage_cmd("race", "--wall", "--agent-cmd", f"{sys.executable} {ROOT / 'canary_agent.py'}")
+        check("canary race exits 0", res.returncode == 0, res.stderr.strip()[-200:] if res.returncode else "")
+        reads_log = (ROOT / ".stage" / "outboxes" / "branch-c.reads.jsonl").read_text(encoding="utf-8")
+        diff_html = (ROOT / ".stage" / "index.html").read_text(encoding="utf-8")
+        check("canary: leak value in exactly one read-log entry", sum(LEAK_CANARY in line for line in reads_log.splitlines()) == 1,
+              f"entries={sum(LEAK_CANARY in line for line in reads_log.splitlines())}")
+        check("canary: leak value exactly once in diff", diff_html.count(LEAK_CANARY) == 1,
+              f"count={diff_html.count(LEAK_CANARY)}")
+        check("redaction: token value nowhere in read log", TOKEN_CANARY not in reads_log)
+        check("redaction: token value nowhere in diff", TOKEN_CANARY not in diff_html)
+        check("redaction: token=<REDACTED> shown in read log", "token=<REDACTED>" in reads_log)
+
+        # --- partial replay ----------------------------------------------------
+        prod_reset()
+        fresh_demo()
+        res = stage_cmd("race", "--agent-cmd", f"{sys.executable} {ROOT / 'partial_agent.py'}")
+        check("partial race exits 0", res.returncode == 0, res.stderr.strip()[-200:] if res.returncode else "")
+        check("partial race: branch-c staged exactly 3", len(report_branch("branch-c")["outbox"]) == 3)
+        res = stage_cmd("commit", "branch-c")
+        out = res.stdout + res.stderr
+        check("partial commit: exits nonzero", res.returncode != 0)
+        check("partial commit: reports PARTIAL with 1 fired / #2 failed / 1 not attempted",
+              "PARTIAL" in out and "1 action(s) fired" in out and "never attempted" in out and "/api/webhook" in out,
+              out.strip()[-300:] if "PARTIAL" not in out else "")
+        check("partial commit: prod matches (post fired, webhook never did)", state_is(prod_state(), 1, 0, 0))
+
+        # --- refusal: no srt, no run -------------------------------------------
+        srt = stage.find_srt()
+        if not srt:
+            check("refusal: srt locatable for the test", False, "find_srt() returned None")
+        else:
+            bak = srt + ".bak-ci"
+            os.rename(srt, bak)
+            try:
+                res = stage_cmd("race", "--wall")
+            finally:
+                os.rename(bak, srt)
+            check("refusal: walled race refuses without srt", res.returncode != 0 and "refusing to run unconfined" in (res.stdout + res.stderr))
+
+    finally:
+        if started_prod is not None:
+            started_prod.terminate()
+            try:
+                started_prod.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                started_prod.kill()
+
+    failed = [r for r in RESULTS if not r[1]]
+    print(f"\n== {len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed ==")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
