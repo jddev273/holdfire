@@ -22,7 +22,7 @@
 
 ## Artifacts
 
-- `demo-claude.gif`, `demo-claude.mp4` — combined race + commit recording
+- `demo-claude.mp4` — combined race + commit recording (GIF version at repo root: `demo-claude.gif`)
 - `race.cast`, `race-clip.cast`, `race.gif`, `race.mp4` — 3-branch walled race
 - `commit.cast`, `commit-clip.cast`, `commit.gif`, `commit.mp4` — snapshot commit & replay
 - `diff-before-commit.png`, `dashboard-after-commit.png` — Playwright screenshots
