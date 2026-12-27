@@ -36,3 +36,15 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("Unavailable (GET /api/state failed)", page)
         self.assertIn("delivery unknown", page)
         self.assertNotIn("./holdfire commit branch-c", page)
+
+    def test_skipped_tests_and_external_receipt_omit_mock_state(self):
+        skipped = [{**self.results[0], "tests_pass": None}]
+        receipt = {
+            "status": "clean",
+            "branch": "branch-solo",
+            "actions": [{"method": "POST", "path": "/v1/issues", "outcome": "confirmed", "http_status": 201}],
+        }
+        page = render_html(skipped, receipt, self.prod_url)
+        self.assertIn("TESTS SKIPPED", page)
+        self.assertNotIn("Mock service before replay", page)
+        self.assertIn("confirmed (HTTP 201)", page)

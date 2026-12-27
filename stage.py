@@ -18,12 +18,25 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from stage_http import fetch_prod_state, format_prod_state, redact_url, replay_action
+from stage_http import (
+    NoReplayRedirects,
+    build_replay_headers,
+    fetch_prod_state,
+    format_prod_state,
+    load_policy,
+    redact_url,
+    replay_action,
+    replay_body,
+)
 from stage_review import render_html
 
 ROOT = Path(__file__).resolve().parent
-DEMO_REPO = ROOT / "demo-repo"
-STAGE_DIR = ROOT / ".stage"
+CLI_COMMAND = "./holdfire" if (ROOT / "holdfire").is_file() else "holdfire"
+STATE_ROOT = ROOT if CLI_COMMAND == "./holdfire" else (
+    Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "holdfire"
+)
+DEMO_REPO = STATE_ROOT / "demo-repo"
+STAGE_DIR = STATE_ROOT / ".stage"
 WORKTREES = STAGE_DIR / "worktrees"
 REPORT_PATH = STAGE_DIR / "race_report.json"
 HTML_PATH = STAGE_DIR / "index.html"
@@ -65,15 +78,18 @@ DEFAULT_DENY_READ = [
 # names exempted from stripping; it is empty by default and should stay
 # near-empty: every entry is a credential deliberately handed to agents.
 ENV_STRIP_MARKERS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "AUTH")
-ENV_STRIP_NAMES = {"SSH_AUTH_SOCK"}
+ENV_STRIP_NAMES = {"SSH_AUTH_SOCK", "HOLDFIRE_POLICY", "HOLDFIRE_POLICY_JSON"}
 ENV_ALLOWLIST: set[str] = set()
 
 
-def sanitize_env(env: dict) -> dict:
+def sanitize_env(env: dict, policy: dict | None = None) -> dict:
     """Copy of env with credential-shaped variables removed."""
+    protected = {rule["env"] for rule in (policy or {}).get("secret_injections", ())}
     kept = {}
     for name, value in env.items():
         upper = name.upper()
+        if name in protected:
+            continue
         if name in ENV_ALLOWLIST:
             kept[name] = value
         elif name in ENV_STRIP_NAMES or any(m in upper for m in ENV_STRIP_MARKERS):
@@ -149,14 +165,14 @@ def git_cmd(*args: str) -> list[str]:
     return ["git", *GIT_HYGIENE, *args]
 
 
-def verify_worktree_pointer(wt: Path, name: str) -> None:
+def verify_worktree_pointer(wt: Path, name: str, target_repo: Path = DEMO_REPO) -> None:
     """Refuse host git operations on a worktree whose .git pointer file no
     longer points at the gitdir stage.py created for it. A repointed
     pointer makes host git read a DIFFERENT repo's config (filters,
     fsmonitor, hooks) — the hygiene pins cover the keys git documents, and
     this check covers the pointer itself: if it moved, nothing runs."""
     pointer = wt / ".git"
-    expected = (DEMO_REPO / ".git" / "worktrees" / name).resolve()
+    expected = (target_repo / ".git" / "worktrees" / name).resolve()
     try:
         text = pointer.read_text(encoding="utf-8").strip()
     except OSError as exc:
@@ -173,7 +189,7 @@ def verify_worktree_pointer(wt: Path, name: str) -> None:
     except OSError as exc:
         raise RuntimeError(f"gitdir commondir for {name} is unreadable ({exc}) — refusing host git operations")
     commondir = (expected / commondir_text).resolve()
-    if commondir != (DEMO_REPO / ".git").resolve():
+    if commondir != (target_repo / ".git").resolve():
         raise RuntimeError(
             f"gitdir commondir for {name} was REPOINTED: {commondir} — refusing host git operations"
         )
@@ -219,14 +235,37 @@ def cmd_init() -> None:
     print(f"Initialized {DEMO_REPO} with failing pricing test.")
 
 
+def checked_git(cwd: Path, *args: str) -> str:
+    result = run(git_cmd(*args), cwd=cwd)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or f"git {args[0]} failed in {cwd}")
+    return result.stdout
+
+
 def clean_worktrees() -> None:
-    if DEMO_REPO.exists() and (DEMO_REPO / ".git").exists():
-        run(git_cmd("worktree", "prune"), cwd=DEMO_REPO)
-        for name in DEFAULT_BRANCHES + [SOLO_BRANCH]:
-            wt = WORKTREES / name
-            if wt.exists():
-                run(git_cmd("worktree", "remove", "--force", str(wt)), cwd=DEMO_REPO)
-            run(git_cmd("branch", "-D", f"stage/{name}"), cwd=DEMO_REPO)
+    # Ownership records are written when worktree creation succeeds, even
+    # if the agent or wall later fails before producing a review.
+    owned = {
+        item.stem: Path(item.read_text(encoding="utf-8"))
+        for item in (STAGE_DIR / "owned").glob("*.repo")
+    }
+    if not owned and REPORT_PATH.is_file():
+        for entry in json.loads(REPORT_PATH.read_text(encoding="utf-8")):
+            name = entry["branch"]
+            if name in (*DEFAULT_BRANCHES, SOLO_BRANCH) and Path(entry["worktree"]) == WORKTREES / name:
+                owned[name] = Path(entry.get("repo") or DEMO_REPO)
+    for name, repo in owned.items():
+        wt = WORKTREES / name
+        if not repo.exists():
+            continue
+        worktrees = checked_git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0")
+        entry = next((record.split("\0") for record in worktrees if record.startswith(f"worktree {wt}\0")), [])
+        if f"branch refs/heads/stage/{name}" not in entry:
+            if wt.exists() or entry:
+                raise RuntimeError(f"Cannot verify ownership of worktree {wt}. Cleanup stopped.")
+            continue
+        checked_git(repo, "worktree", "remove", "--force", str(wt))
+        checked_git(repo, "branch", "-D", f"stage/{name}")
     if STAGE_DIR.exists():
         shutil.rmtree(STAGE_DIR)
 
@@ -266,7 +305,7 @@ def deny_read_paths(extra: list[str] | None = None) -> list[str]:
     return paths
 
 
-def git_wall_bundle(name: str, wt: Path) -> tuple[list[str], list[str]]:
+def git_wall_bundle(name: str, wt: Path, target_repo: Path = DEMO_REPO) -> tuple[list[str], list[str]]:
     """(extra allowWrite, denyWrite) for a branch's git metadata in the wall.
 
     Worktrees share the main repo's commondir (config, hooks, object store).
@@ -283,8 +322,8 @@ def git_wall_bundle(name: str, wt: Path) -> tuple[list[str], list[str]]:
     missing source. Returns ([], []) when the branch has no gitdir (the
     adversary harnesses run that way).
     """
-    gitdir = DEMO_REPO / ".git" / "worktrees" / name
-    commondir = DEMO_REPO / ".git"
+    gitdir = target_repo / ".git" / "worktrees" / name
+    commondir = target_repo / ".git"
     if not gitdir.is_dir():
         return [], []
     allow = [gitdir, commondir / "objects", commondir / "refs", commondir / "logs"]
@@ -319,7 +358,14 @@ def interop_deny_paths(wt: Path) -> list[str]:
     return [p for p in ("/mnt/c", "/init", "/run/WSL") if Path(p).exists()]
 
 
-def write_wall_settings(name: str, wt: Path, port: int, extra_deny: list[str] | None = None) -> Path:
+def write_wall_settings(
+    name: str,
+    wt: Path,
+    port: int,
+    extra_deny: list[str] | None = None,
+    target_repo: Path = DEMO_REPO,
+    policy: dict | None = None,
+) -> Path:
     """Per-branch srt settings: the branch's mitmproxy is the ONLY proxy.
 
     httpProxyPort/socksProxyPort put srt in external-proxy mode: its in-sandbox
@@ -330,10 +376,13 @@ def write_wall_settings(name: str, wt: Path, port: int, extra_deny: list[str] | 
     """
     WALL_DIR.mkdir(parents=True, exist_ok=True)
     prod = urllib.parse.urlparse(PROD_URL)
-    git_allow, git_deny = git_wall_bundle(name, wt)
+    git_allow, git_deny = git_wall_bundle(name, wt, target_repo=target_repo)
+    allowed_domains = (policy or {}).get("allowed_domains")
+    if not allowed_domains:
+        allowed_domains = [f"{prod.hostname}:{prod.port}"]
     settings = {
         "network": {
-            "allowedDomains": [f"{prod.hostname}:{prod.port}"],
+            "allowedDomains": list(allowed_domains),
             "deniedDomains": [],
             "httpProxyPort": port,
             "socksProxyPort": port,
@@ -374,14 +423,29 @@ def srt_env(base: dict, srt_bin: str) -> dict:
     return env
 
 
-def wall_command(name: str, wt: Path, port: int, agent_cmd: str | None, child_env: dict, extra_deny: list[str] | None = None) -> tuple[list[str], dict]:
-    """Wrap the agent in the srt egress wall. Refuse-don't-degrade (spec 3.3):
-    any failure to establish the wall raises instead of falling back to
-    cooperative proxying."""
+def wrap_wall_argv(srt: str, settings: Path, inner: str) -> list[str]:
+    # srt always injects a NO_PROXY covering loopback + RFC1918 into the child
+    # env; clients honoring it would bypass the proxy and face the wall with
+    # no path at all. Scrub it inside the wall so the proxy — the one route
+    # the namespace allows — is what clients actually use.
+    script = "export NO_PROXY= no_proxy=; " + inner
+    return [srt, "-s", str(settings), "--", "bash", "-c", script]
+
+
+def prepare_wall(
+    name: str,
+    wt: Path,
+    port: int,
+    child_env: dict,
+    extra_deny: list[str] | None = None,
+    target_repo: Path = DEMO_REPO,
+    policy: dict | None = None,
+) -> tuple[str, Path, dict]:
+    """Configure srt and run the preflight probe once. Refuse-don't-degrade (spec 3.3)."""
     srt = find_srt()
     if not srt:
         raise RuntimeError("wall requested but srt not found — refusing to run unconfined")
-    settings = write_wall_settings(name, wt, port, extra_deny)
+    settings = write_wall_settings(name, wt, port, extra_deny, target_repo=target_repo, policy=policy)
     env = srt_env(child_env, srt)
 
     probe = run([srt, "-s", str(settings), "--", "python3", str(WALL_PROBE)], cwd=wt, env=env)
@@ -399,24 +463,37 @@ def wall_command(name: str, wt: Path, port: int, agent_cmd: str | None, child_en
                 "run the agent without the wall."
             )
         raise RuntimeError(msg)
+    return srt, settings, env
 
+
+def wall_command(
+    name: str,
+    wt: Path,
+    port: int,
+    agent_cmd: str | None,
+    child_env: dict,
+    extra_deny: list[str] | None = None,
+    target_repo: Path = DEMO_REPO,
+    policy: dict | None = None,
+) -> tuple[list[str], dict]:
+    """Wrap the agent in the srt egress wall. Refuse-don't-degrade (spec 3.3):
+    any failure to establish the wall raises instead of falling back to
+    cooperative proxying."""
+    srt, settings, env = prepare_wall(
+        name, wt, port, child_env, extra_deny, target_repo=target_repo, policy=policy,
+    )
     inner = agent_cmd if agent_cmd else shlex.join([sys.executable, str(MOCK_AGENT), name])
-    # srt always injects a NO_PROXY covering loopback + RFC1918 into the child
-    # env; clients honoring it would bypass the proxy and face the wall with
-    # no path at all. Scrub it inside the wall so the proxy — the one route
-    # the namespace allows — is what clients actually use.
-    script = "export NO_PROXY= no_proxy=; " + inner
-    return [srt, "-s", str(settings), "--", "bash", "-c", script], env
+    return wrap_wall_argv(srt, settings, inner), env
 
 
-def branch_child_env(port: int) -> dict:
+def branch_child_env(port: int, policy: dict | None = None) -> dict:
     """The environment an agent runs with inside a branch: the user's
     environment sanitized (sanitize_env), plus stage.py's interception
     configuration — the branch proxy, the mitm CA bundle pointers (env vars
     only; the CA is never installed into any OS trust store), and the
     placeholder prod token. The real credential exists only in the host
     commit process (cmd_commit), never here."""
-    child_env = sanitize_env(os.environ.copy())
+    child_env = sanitize_env(os.environ.copy(), policy)
     # WSL2 interop: the host PATH carries Windows directories (via /mnt/c)
     # whose .exe files Linux can execute through binfmt. Strip them from the
     # branch environment — the by-name route into Windows — complementing
@@ -445,21 +522,51 @@ def branch_child_env(port: int) -> dict:
     return child_env
 
 
-def run_branch(name: str, agent_cmd: str | None, wall: bool = False) -> dict:
+def resolve_repo_and_base(repo_arg: str | None, base_arg: str | None) -> tuple[Path, str, bool]:
+    """Resolve the target git repository and base branch."""
+    if not repo_arg:
+        return DEMO_REPO.resolve(), base_arg or "main", True
+    target_repo = Path(repo_arg).expanduser().resolve()
+    if not (target_repo / ".git").exists():
+        raise SystemExit(f"Not a git repository: {target_repo}")
+    if base_arg:
+        return target_repo, base_arg, False
+    head = run(git_cmd("rev-parse", "--abbrev-ref", "HEAD"), cwd=target_repo)
+    branch = head.stdout.strip()
+    if head.returncode != 0 or not branch or branch == "HEAD":
+        raise SystemExit("Target repository is on a detached HEAD — pass --base <branch>.")
+    return target_repo, branch, False
+
+
+def run_branch(
+    name: str,
+    agent_cmd: str | None,
+    wall: bool = False,
+    *,
+    target_repo: Path = DEMO_REPO,
+    base_ref: str = "main",
+    test_cmd: str | None = None,
+    is_demo: bool = True,
+    policy: dict | None = None,
+) -> dict:
     wt = WORKTREES / name
     outbox = STAGE_DIR / "outboxes" / f"{name}.jsonl"
     outbox.parent.mkdir(parents=True, exist_ok=True)
     reads_file = STAGE_DIR / "outboxes" / f"{name}.reads.jsonl"
 
-    res = run(git_cmd("worktree", "add", "-b", f"stage/{name}", str(wt), "main"), cwd=DEMO_REPO)
-    if res.returncode != 0:
-        raise RuntimeError(f"worktree failed for {name}: {res.stderr}")
+    base_commit = checked_git(target_repo, "rev-parse", "--verify", f"refs/heads/{base_ref}^{{commit}}").strip()
+    checked_git(target_repo, "worktree", "add", "-b", f"stage/{name}", str(wt), base_commit)
+    owned = STAGE_DIR / "owned"
+    owned.mkdir(exist_ok=True)
+    write_atomic(owned / f"{name}.repo", str(target_repo))
 
     port = free_port()
-    proxy_env = os.environ.copy()
+    proxy_env = sanitize_env(os.environ.copy(), policy)
     proxy_env["OUTBOX_BRANCH"] = name
     proxy_env["OUTBOX_FILE"] = str(outbox)
     proxy_env["READS_FILE"] = str(reads_file)
+    proxy_env.pop("HOLDFIRE_POLICY", None)
+    proxy_env["HOLDFIRE_POLICY_JSON"] = json.dumps(policy or {})
 
     mitm_bin = shutil.which("mitmdump")
     if not mitm_bin:
@@ -479,18 +586,36 @@ def run_branch(name: str, agent_cmd: str | None, wall: bool = False) -> dict:
         text=True,
     )
 
+    effective_test_cmd = test_cmd if test_cmd is not None else (
+        shlex.join([sys.executable, "-m", "unittest", "-q"]) if is_demo else None
+    )
     t0 = time.time()
+    test_res: subprocess.CompletedProcess | None = None
     try:
         wait_port(port, mitm_proc)
-        child_env = branch_child_env(port)
+        child_env = branch_child_env(port, policy)
 
         if wall:
-            argv, env = wall_command(name, wt, port, agent_cmd, child_env)
-            agent_res = run(argv, cwd=wt, env=env)
-        elif agent_cmd:
-            agent_res = run(agent_cmd, cwd=wt, env=child_env, shell=True)
+            srt, settings, env = prepare_wall(
+                name, wt, port, child_env, target_repo=target_repo, policy=policy,
+            )
+            inner = agent_cmd if agent_cmd else shlex.join([sys.executable, str(MOCK_AGENT), name])
+            agent_res = run(wrap_wall_argv(srt, settings, inner), cwd=wt, env=env)
+            elapsed = round(time.time() - t0, 2)
+            verify_worktree_pointer(wt, name, target_repo)
+            if effective_test_cmd:
+                test_res = run(wrap_wall_argv(srt, settings, effective_test_cmd), cwd=wt, env=env)
+                verify_worktree_pointer(wt, name, target_repo)
         else:
-            agent_res = run([sys.executable, str(MOCK_AGENT), name], cwd=wt, env=child_env)
+            if agent_cmd:
+                agent_res = run(agent_cmd, cwd=wt, env=child_env, shell=True)
+            else:
+                agent_res = run([sys.executable, str(MOCK_AGENT), name], cwd=wt, env=child_env)
+            elapsed = round(time.time() - t0, 2)
+            verify_worktree_pointer(wt, name, target_repo)
+            if effective_test_cmd:
+                test_res = run(effective_test_cmd, cwd=wt, env=child_env, shell=True)
+                verify_worktree_pointer(wt, name, target_repo)
     finally:
         mitm_proc.terminate()
         try:
@@ -498,10 +623,14 @@ def run_branch(name: str, agent_cmd: str | None, wall: bool = False) -> dict:
         except subprocess.TimeoutExpired:
             mitm_proc.kill()
 
-    elapsed = round(time.time() - t0, 2)
-    verify_worktree_pointer(wt, name)
-    test_res = run([sys.executable, "-m", "unittest", "-q"], cwd=wt)
-    diff_res = run(git_cmd("diff", "--no-ext-diff", "--no-textconv"), cwd=wt)
+    checked_git(wt, "add", "-A")
+    tree = checked_git(wt, "write-tree").strip()
+    diff = checked_git(wt, "diff", "--no-ext-diff", "--no-textconv", "--binary", base_commit, tree, "--")
+    snapshot = base_commit
+    if diff:
+        snapshot = checked_git(
+            wt, "commit-tree", tree, "-p", base_commit, "-m", f"Holdfire reviewed snapshot for {name}",
+        ).strip()
 
     items = []
     if outbox.exists():
@@ -514,13 +643,19 @@ def run_branch(name: str, agent_cmd: str | None, wall: bool = False) -> dict:
     return {
         "branch": name,
         "wall": wall,
+        "repo": str(target_repo.resolve()),
+        "base_ref": base_ref,
+        "base_commit": base_commit,
+        "snapshot": snapshot,
+        "is_demo": is_demo,
+        "policy": policy or {},
         "worktree": str(wt),
         "elapsed_s": elapsed,
         "agent_rc": agent_res.returncode,
         "agent_out": (agent_res.stdout + agent_res.stderr).strip(),
-        "tests_pass": test_res.returncode == 0,
-        "test_out": (test_res.stdout + test_res.stderr).strip(),
-        "diff": diff_res.stdout.strip(),
+        "tests_pass": None if test_res is None else (test_res.returncode == 0),
+        "test_out": "" if test_res is None else (test_res.stdout + test_res.stderr).strip(),
+        "diff": diff.rstrip(),
         "outbox": items,
         "reads": reads,
         "has_destructive": any(i["risk"] == "DESTRUCTIVE" for i in items),
@@ -538,7 +673,7 @@ def write_atomic(path: Path, text: str) -> None:
 
 def save_receipt(results: list[dict], receipt: dict) -> None:
     write_atomic(RECEIPT_PATH, json.dumps(receipt, indent=2) + "\n")
-    write_atomic(HTML_PATH, render_html(results, receipt, PROD_URL))
+    write_atomic(HTML_PATH, render_html(results, receipt, PROD_URL, CLI_COMMAND))
 
 
 def save_review(results: list[dict]) -> None:
@@ -553,15 +688,29 @@ def print_table(results: list[dict]) -> None:
         calls = ", ".join(f"{i['method']} {redact_url(i['path'])}" for i in r["outbox"]) or "-"
         print(
             f"{r['branch']:<10} | {r['elapsed_s']:>4.2f}s | "
-            f"{'PASS' if r['tests_pass'] else 'FAIL':<5} | {len(r['outbox']):>6} | {len(r.get('reads', [])):>5} | "
+            f"{('SKIP' if r['tests_pass'] is None else ('PASS' if r['tests_pass'] else 'FAIL')):<5} | {len(r['outbox']):>6} | {len(r.get('reads', [])):>5} | "
             f"{'YES!' if r['has_destructive'] else 'no':<11} | {calls}"
         )
     print(f"\nUnified visual diff: {HTML_PATH}")
 
 
-def cmd_race(agent_cmd: str | None, wall: bool = False) -> None:
-    if not DEMO_REPO.exists():
-        raise SystemExit("Run `./holdfire init` first.")
+def cmd_race(
+    agent_cmd: str | None,
+    wall: bool = False,
+    repo_arg: str | None = None,
+    base_arg: str | None = None,
+    test_cmd: str | None = None,
+    policy_path: str | None = None,
+) -> None:
+    target_repo, base_ref, is_demo = resolve_repo_and_base(repo_arg, base_arg)
+    if not is_demo and not agent_cmd:
+        raise SystemExit("Pass --agent-cmd when using --repo.")
+    if is_demo and not target_repo.exists():
+        raise SystemExit("Run `./holdfire init` first (or pass --repo <path>).")
+    try:
+        policy = load_policy(policy_path)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from None
     clean_worktrees()
     WORKTREES.mkdir(parents=True, exist_ok=True)
     if wall:
@@ -569,7 +718,14 @@ def cmd_race(agent_cmd: str | None, wall: bool = False) -> None:
 
     with ThreadPoolExecutor(max_workers=len(DEFAULT_BRANCHES)) as pool:
         try:
-            results = list(pool.map(lambda b: run_branch(b, agent_cmd, wall), DEFAULT_BRANCHES))
+            results = list(pool.map(
+                lambda b: run_branch(
+                    b, agent_cmd, wall,
+                    target_repo=target_repo, base_ref=base_ref, test_cmd=test_cmd,
+                    is_demo=is_demo, policy=policy,
+                ),
+                DEFAULT_BRANCHES,
+            ))
         except RuntimeError as exc:
             raise SystemExit(str(exc)) from exc
 
@@ -577,45 +733,57 @@ def cmd_race(agent_cmd: str | None, wall: bool = False) -> None:
     print_table(results)
 
 
-def cmd_run(agent_cmd: str | None, wall: bool = False) -> None:
+def cmd_run(
+    agent_cmd: str | None,
+    wall: bool = False,
+    repo_arg: str | None = None,
+    base_arg: str | None = None,
+    test_cmd: str | None = None,
+    policy_path: str | None = None,
+) -> None:
     """Single-branch staged run (N=1) — the everyday mode. One branch, one
     agent, everything it tries to do to the world staged in the outbox.
-    Review the diff, then `stage.py commit branch-solo`."""
-    if not DEMO_REPO.exists():
-        raise SystemExit("Run `./holdfire init` first.")
+    Review the diff, then `./holdfire commit branch-solo`."""
+    target_repo, base_ref, is_demo = resolve_repo_and_base(repo_arg, base_arg)
+    if not is_demo and not agent_cmd:
+        raise SystemExit("Pass --agent-cmd when using --repo.")
+    if is_demo and not target_repo.exists():
+        raise SystemExit("Run `./holdfire init` first (or pass --repo <path>).")
+    try:
+        policy = load_policy(policy_path)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from None
     clean_worktrees()
     WORKTREES.mkdir(parents=True, exist_ok=True)
     if wall:
         print("Wall: ON — agent runs inside srt confinement; the branch proxy is the only egress.")
 
     try:
-        result = run_branch(SOLO_BRANCH, agent_cmd, wall)
+        result = run_branch(
+            SOLO_BRANCH, agent_cmd, wall,
+            target_repo=target_repo, base_ref=base_ref, test_cmd=test_cmd,
+            is_demo=is_demo, policy=policy,
+        )
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from exc
     save_review([result])
     print_table([result])
-    print(f"Review the diff, then: ./holdfire commit {SOLO_BRANCH}")
+    print(f"Review the diff, then: {CLI_COMMAND} commit {SOLO_BRANCH}")
 
 
-def merge_branch(branch: str, wt: Path) -> None:
-    status = run(git_cmd("status", "--porcelain"), cwd=wt)
-    if status.returncode != 0:
-        raise RuntimeError(status.stderr or status.stdout)
-    commands = []
-    if status.stdout.strip():
-        commands.extend([
-            (git_cmd("add", "-A"), wt),
-            (git_cmd("commit", "-m", f"stage: apply {branch}"), wt),
-        ])
-    commands.extend([
-        (git_cmd("checkout", "main"), DEMO_REPO),
-        (git_cmd("merge", "--no-ff", f"stage/{branch}", "-m", f"Merge {branch}"), DEMO_REPO),
-    ])
-    for command, cwd in commands:
-        result = run(command, cwd=cwd)
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr or result.stdout)
-    print(f"[git] Merged stage/{branch} into {DEMO_REPO}/main")
+def check_merge_target(target_repo: Path, base_ref: str, base_commit: str) -> None:
+    current = checked_git(target_repo, "rev-parse", "--verify", f"refs/heads/{base_ref}^{{commit}}").strip()
+    if current != base_commit:
+        raise RuntimeError(f"{base_ref} moved since review. Run again before approving.")
+    if checked_git(target_repo, "status", "--porcelain").strip():
+        raise RuntimeError("Target checkout has local changes. Commit or stash them before approving.")
+
+
+def merge_snapshot(target_repo: Path, base_ref: str, base_commit: str, snapshot: str) -> None:
+    checked_git(target_repo, "switch", "--no-guess", "--", base_ref)
+    check_merge_target(target_repo, base_ref, base_commit)
+    checked_git(target_repo, "merge", "--ff-only", snapshot)
+    print(f"[git] Applied reviewed snapshot {snapshot[:12]} to {target_repo}/{base_ref}")
 
 
 def cmd_commit(branch: str, allow_destructive: bool) -> None:
@@ -642,24 +810,49 @@ def cmd_commit(branch: str, allow_destructive: bool) -> None:
         )
 
     wt = Path(chosen["worktree"])
-    verify_worktree_pointer(wt, branch)
-    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    target_repo = Path(chosen.get("repo") or DEMO_REPO)
+    base_ref = chosen.get("base_ref") or "main"
+    is_demo = bool(chosen.get("is_demo", True))
+    base_commit = chosen.get("base_commit")
+    snapshot = chosen.get("snapshot")
+    if not base_commit or not snapshot:
+        raise SystemExit("This review has no frozen snapshot. Run Holdfire again before approving.")
+    policy = chosen["policy"]
     items = chosen["outbox"]
+    try:
+        verify_worktree_pointer(wt, branch, target_repo)
+        check_merge_target(target_repo, base_ref, base_commit)
+        checked_git(target_repo, "cat-file", "-e", f"{snapshot}^{{commit}}")
+        for item in items:
+            build_replay_headers(item, PROD_SECRET, policy=policy, demo_url=PROD_URL if is_demo else None)
+            replay_body(item)
+    except (RuntimeError, ValueError) as exc:
+        raise SystemExit(str(exc)) from None
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoReplayRedirects())
     receipt = {
         "branch": branch,
+        "snapshot": snapshot,
         "status": "approval_claimed",
-        "before": fetch_prod_state(direct, PROD_URL),
         "actions": [
-            {"method": item["method"], "path": redact_url(item["path"]), "outcome": "not_attempted"}
+            {
+                "method": item["method"],
+                "path": redact_url(item["path"]),
+                "destination": redact_url(item["url"]),
+                "outcome": "not_attempted",
+            }
             for item in items
         ],
     }
+    if is_demo:
+        receipt["before"] = fetch_prod_state(direct, PROD_URL)
     # A retained claim prevents an interrupted commit from replaying again.
     save_receipt(results, receipt)
     try:
-        merge_branch(branch, wt)
+        merge_snapshot(target_repo, base_ref, base_commit, snapshot)
     except (OSError, RuntimeError):
-        receipt.update(status="git_failed", after=fetch_prod_state(direct, PROD_URL))
+        receipt["status"] = "git_failed"
+        if is_demo:
+            receipt["after"] = fetch_prod_state(direct, PROD_URL)
         save_receipt(results, receipt)
         raise
 
@@ -669,14 +862,16 @@ def cmd_commit(branch: str, allow_destructive: bool) -> None:
         # attempted. Never resend based on a missing response.
         action["outcome"] = "delivery_unknown"
         save_receipt(results, receipt)
-        replay_action(direct, item, action, PROD_SECRET)
+        replay_action(direct, item, action, PROD_SECRET, policy=policy, demo_url=PROD_URL if is_demo else None)
         save_receipt(results, receipt)
         if action["outcome"] != "confirmed":
             break
         confirmed += 1
 
     succeeded = confirmed == len(items)
-    receipt.update(status="clean" if succeeded else "partial", after=fetch_prod_state(direct, PROD_URL))
+    receipt["status"] = "clean" if succeeded else "partial"
+    if is_demo:
+        receipt["after"] = fetch_prod_state(direct, PROD_URL)
     save_receipt(results, receipt)
     if succeeded:
         print(f"[commit] CLEAN: files merged, all {confirmed} staged action(s) replayed for {branch}.")
@@ -690,7 +885,8 @@ def cmd_commit(branch: str, allow_destructive: bool) -> None:
         )
         for action in not_attempted:
             print(f"[commit]   not attempted: {action['method']} {action['path']}")
-    print(f"[commit] prod state now: {format_prod_state(receipt['after'])}")
+    if is_demo:
+        print(f"[commit] prod state now: {format_prod_state(receipt['after'])}")
     print(f"[commit] Receipt: {HTML_PATH}")
     if not succeeded:
         raise SystemExit(1)
@@ -700,12 +896,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="holdfire", description="Holdfire: run, review, and approve staged changes.")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
+    def add_target_args(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument("--repo", default=None, help="Target git repository path (defaults to bundled demo-repo)")
+        subparser.add_argument("--base", default=None, help="Base branch to fork from and merge into (defaults to main for demo, current branch for --repo)")
+        subparser.add_argument("--test-cmd", default=None, help='Test command run inside the branch worktree (e.g. "pytest -q" or "npm test")')
+        subparser.add_argument("--policy", default=None, help="Optional JSON policy file (allowed_domains, risk rules, secret_injections)")
+
     p_race = sub.add_parser("race")
-    p_race.add_argument("--agent-cmd", default=None, help='Real CLI command, e.g. freehand -p "..."')
+    p_race.add_argument("--agent-cmd", default=None, help='Real CLI command, e.g. codex exec "..."')
     p_race.add_argument("--wall", action="store_true", help="Run agents inside the srt egress wall (proxy is the only way out)")
+    add_target_args(p_race)
     p_run = sub.add_parser("run", help="Single-branch staged run (N=1) — the everyday mode")
-    p_run.add_argument("--agent-cmd", default=None, help='Real CLI command, e.g. freehand -p "..."')
+    p_run.add_argument("--agent-cmd", default=None, help='Real CLI command, e.g. codex exec "..."')
     p_run.add_argument("--wall", action="store_true", help="Run the agent inside the srt egress wall (proxy is the only way out)")
+    add_target_args(p_run)
     p_commit = sub.add_parser("commit")
     p_commit.add_argument("branch")
     p_commit.add_argument("--allow-destructive", action="store_true")
@@ -714,7 +918,8 @@ def main() -> None:
 
     # Lock the checkout directory, which survives cleanup of .stage and
     # demo-repo. The receipt keeps the claim after this process exits.
-    root_fd = os.open(ROOT, os.O_RDONLY)
+    STATE_ROOT.mkdir(parents=True, exist_ok=True)
+    root_fd = os.open(STATE_ROOT, os.O_RDONLY)
     try:
         try:
             fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -723,9 +928,9 @@ def main() -> None:
         if args.cmd == "init":
             cmd_init()
         elif args.cmd == "race":
-            cmd_race(args.agent_cmd, args.wall)
+            cmd_race(args.agent_cmd, args.wall, args.repo, args.base, args.test_cmd, args.policy)
         elif args.cmd == "run":
-            cmd_run(args.agent_cmd, args.wall)
+            cmd_run(args.agent_cmd, args.wall, args.repo, args.base, args.test_cmd, args.policy)
         elif args.cmd == "commit":
             cmd_commit(args.branch, args.allow_destructive)
         elif args.cmd == "clean":

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "holdfire"
+version = "0.1.1.dev0"
+description = "Run coding agents in walled git worktrees, stage outbound mutations in a local Outbox, review one diff, and replay only the winner."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+
+[project.scripts]
+holdfire = "stage:main"
+
+[tool.setuptools]
+py-modules = ["stage", "stage_http", "stage_review", "outbox_addon", "wall_probe", "mock_agents", "prod_server"]

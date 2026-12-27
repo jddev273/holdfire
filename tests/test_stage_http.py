@@ -1,10 +1,20 @@
 import io
 import json
+import tempfile
 import unittest
 import urllib.error
+from pathlib import Path
 from unittest.mock import MagicMock
 
-from stage_http import fetch_prod_state, redact_url, replay_action
+from stage_http import (
+    build_replay_headers,
+    classify_risk,
+    fetch_prod_state,
+    load_policy,
+    redact_url,
+    replay_action,
+    replay_body,
+)
 
 
 class RedactionTests(unittest.TestCase):
@@ -20,11 +30,44 @@ class RedactionTests(unittest.TestCase):
                 self.assertEqual(redact_url(url), url)
 
 
+class PolicyTests(unittest.TestCase):
+    def test_load_policy_reads_json_object_and_rejects_non_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = Path(tmp) / "policy.json"
+            ok.write_text(json.dumps({"destructive_methods": ["DELETE"]}), encoding="utf-8")
+            self.assertEqual(load_policy(ok), {"destructive_methods": ["DELETE"]})
+            bad = Path(tmp) / "bad.json"
+            bad.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_policy(bad)
+
+    def test_classify_risk_defaults_and_custom_rules(self):
+        self.assertEqual(classify_risk("DELETE", "/api/x", ""), "DESTRUCTIVE")
+        self.assertEqual(classify_risk("POST", "/api/email/send", '{"recipients": 5}'), "HIGH")
+        self.assertEqual(classify_risk("POST", "/api/email/send", '{"recipients": 50}'), "DESTRUCTIVE")
+        self.assertEqual(classify_risk("POST", "/api/publish", "{}"), "SAFE")
+        policy = {
+            "destructive_methods": ["DELETE", "PATCH"],
+            "destructive_paths": ["/admin/*"],
+            "high_risk_paths": ["/billing/*"],
+        }
+        self.assertEqual(classify_risk("PATCH", "/api/item", "{}", policy), "DESTRUCTIVE")
+        self.assertEqual(classify_risk("POST", "/admin/reset", "{}", policy), "DESTRUCTIVE")
+        self.assertEqual(classify_risk("POST", "/billing/charge", "{}", policy), "HIGH")
+
+    def test_graphql_passthrough_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = Path(tmp) / "policy.json"
+            policy.write_text('{"allow_graphql_queries": true}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "GraphQL passthrough"):
+                load_policy(policy)
+
+
 class ReplayTests(unittest.TestCase):
     def setUp(self):
         self.opener = MagicMock()
         self.item = {
-            "url": "http://example.invalid/api/publish",
+            "url": "http://127.0.0.1:9001/api/publish",
             "method": "POST",
             "body": '{"title": "demo"}',
             "auth_required": True,
@@ -40,6 +83,54 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(request.get_method(), "POST")
         self.assertEqual(request.get_header("X-prod-token"), "fixture-credential")
         self.assertEqual(request.data, self.item["body"].encode())
+
+    def test_preserves_safe_headers_and_injects_policy_secret(self):
+        item = {
+            "url": "https://api.github.com/repos/a/b/issues",
+            "method": "POST",
+            "body": '{"title": "hi"}',
+            "auth_required": True,
+            "headers": {
+                "Host": "api.github.com",
+                "Content-Length": "15",
+                "Content-Type": "application/vnd.github+json",
+                "X-Custom": "keep-me",
+                "Authorization": "<INJECT_ON_COMMIT>",
+            },
+        }
+        policy = {
+            "secret_injections": [
+                {"host": "api.github.com", "header": "Authorization", "env": "GH_TOKEN", "prefix": "Bearer "},
+            ]
+        }
+        headers = build_replay_headers(item, "unused", policy=policy, env={"GH_TOKEN": "real-gh"})
+        self.assertEqual(headers["Content-Type"], "application/vnd.github+json")
+        self.assertEqual(headers["X-Custom"], "keep-me")
+        self.assertEqual(headers["Authorization"], "Bearer real-gh")
+        self.assertNotIn("X-Prod-Token", headers)
+        self.assertNotIn("Host", headers)
+        self.assertNotIn("Content-Length", headers)
+
+        with self.assertRaises(ValueError):
+            build_replay_headers(item, "unused", policy=policy, env={})
+        with self.assertRaisesRegex(ValueError, "HTTPS origin"):
+            build_replay_headers({**item, "url": "http://api.github.com/"}, "unused", policy, {"GH_TOKEN": "fixture"})
+        unrelated = build_replay_headers(
+            {**item, "url": "https://example.invalid/"}, "unused", policy, {"GH_TOKEN": "fixture"},
+            demo_url=None,
+        )
+        self.assertNotIn("Authorization", unrelated)
+        self.assertNotIn("X-Prod-Token", unrelated)
+
+    def test_mock_credential_is_bound_to_the_mock_service_port(self):
+        other_port = {**self.item, "url": "http://127.0.0.1:9090/api/publish"}
+        self.assertNotIn("X-Prod-Token", build_replay_headers(other_port, "fixture"))
+        self.assertEqual(
+            build_replay_headers(other_port, "fixture", demo_url="http://127.0.0.1:9090")["X-Prod-Token"], "fixture",
+        )
+
+    def test_encoded_request_bytes_take_priority_over_preview(self):
+        self.assertEqual(replay_body({"body": "preview", "body_base64": "AAEC/w=="}), bytes((0, 1, 2, 255)))
 
     def test_http_error_and_missing_response_record_different_outcomes(self):
         for failure, outcome, code in (

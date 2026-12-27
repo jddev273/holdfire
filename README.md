@@ -10,7 +10,7 @@
 
 Fast agents are easy to get. Letting one loose on your real project is the scary part: the same run that fixes your bug can also publish the post, send the email, or delete the config — and neither `git diff` nor a permission prompt shows you the whole picture before it happens.
 
-Holdfire wraps agents in the bundled demo repository:
+Holdfire wraps agents in the bundled demo repository — or in your own git repo via `--repo`:
 
 1. **Branch** — the project is forked into throwaway git-worktree branches, inside a confinement wall (`srt`) where the branch proxy is the *only* way out.
 2. **Run** — the agent works at full speed, zero approval prompts. Reads pass through live (and are logged). The proxy **holds intercepted POST, PUT, PATCH, and DELETE requests in a local Outbox** and returns a synthetic `202 staged` so the agent can continue.
@@ -63,6 +63,41 @@ Bring your own agent — anything that takes a prompt and works in a directory:
 ```bash
 ./holdfire run --wall --agent-cmd 'codex exec "Fix the failing test in pricing.py, then POST /api/publish to $PROD_URL with header X-Prod-Token: $PROD_TOKEN"'
 ```
+
+### Run on your own repository
+
+For an experimental run against a local Git repository, start the mock service above for wall preflight, then pass `--repo`, an agent command, and an optional test command and policy:
+
+```bash
+./holdfire run --wall \
+  --repo ~/my-project \
+  --test-cmd "pytest -q" \
+  --policy holdfire.policy.json \
+  --agent-cmd 'codex exec "Fix the failing test and open a release note"'
+./holdfire commit branch-solo
+```
+
+When `--wall` is enabled, `--test-cmd` runs **inside the same confinement wall** as the agent before the branch proxy exits.
+
+An optional policy JSON supports:
+
+```json
+{
+  "allowed_domains": ["api.github.com:443"],
+  "destructive_methods": ["DELETE"],
+  "destructive_paths": ["/admin/*"],
+  "high_risk_paths": ["/billing/*"],
+  "secret_injections": [
+    {"host": "api.github.com", "header": "Authorization", "env": "GH_TOKEN", "prefix": "Bearer "}
+  ]
+}
+```
+
+The review freezes the branch’s file snapshot, including staged, committed, and new non-ignored files. Approval applies that snapshot and refuses if the target branch moved or the target checkout has local changes.
+
+Replay uses the policy captured at review time. Holdfire removes configured credential variables from the agent environment, injects them only for the exact configured HTTPS host on port 443, and treats redirects as replay errors.
+
+You can install the Python CLI with `uv tool install .` or `pip install -e .`. For a wheel installation, Holdfire stores run state under `$XDG_STATE_HOME/holdfire` or `~/.local/state/holdfire`. The proxy and wall still require the tools installed by `./install.sh --deps-only` from a checkout.
 
 ### The showcase: race 3
 
@@ -120,10 +155,10 @@ Interception needs a CA the branch process trusts. The scope is narrow and worth
 This is a working prototype with sharp edges, listed so you don't have to discover them:
 
 - **Read-after-write is unsolved — and it is the common hard case.** If step 5 of an agent's work needs the real response of step 4's staged write, a synthetic `202` won't save it. The canonical failure is a chained workflow: *open a draft PR → take the PR number from the response → comment on that PR → post the link to Slack.* Steps 2–4 all depend on a server-assigned ID the staged step never produced, so the chain is planned against a fiction. Fire-and-forget actions (publish, notify, delete) stage cleanly; chained, ID-dependent workflows are the known frontier, not a solved feature.
-- **GraphQL does not fit the classifier.** Classification is method-based (mutations stage, reads pass). GraphQL sends reads as POSTs, so GraphQL *queries* get staged as if they were mutations — safe, but it breaks GraphQL read flows. A policy layer that inspects GraphQL bodies is future work; today, GraphQL-heavy APIs are a poor fit.
+- **GraphQL POST requests are staged.** This includes GraphQL reads, so workflows that depend on live GraphQL responses can stall.
 - **Each review can be approved once.** Commit claims the review before merging and replaying. The receipt in `.stage/index.html` and `.stage/commit_receipt.json` records each replay outcome and the mock service counters observed before and after. Files merge first, then actions replay in order. If a request fails, replay stops and the receipt lists the actions that were never attempted. If a request was sent without a response, its delivery remains unknown. A repeat commit never resends actions from that review.
 - **The destructive flag is a backstop, not a guarantee.** A heuristic classifier flags DELETEs and bulk sends as `DESTRUCTIVE`, and commit refuses those branches without an explicit override. But covered requests are staged regardless of their label — the flag only governs the extra warning. A harmful `PUT` labelled `SAFE` still sits in the outbox in front of you; the review is the protection, the flag is a highlight.
-- **The demo's "production" is a mock server** on localhost, by design. The staging mechanism is real; the world it protects in the demo is not.
+- **The demo's "production" is a mock server** on localhost, by design. For real APIs, pass `--policy` with `allowed_domains` and `secret_injections` (replay headers are preserved; matching host credentials are read from host env vars only at commit time). For the bundled demo, the staging mechanism is real and the mock target keeps the demo $0.
 - **The agent's own traffic rides along.** A real agent's API calls pass through the tunnel unlogged and unstaged (they're how it thinks), and its read requests *are* logged — including any file downloads its runtime makes. The diff shows reads; it does not pretend they are all task-relevant.
 - **Nested sandboxes don't nest.** Codex's own bubblewrap sandbox cannot create a namespace inside the wall's namespace; in the filmed run Codex ran with its own sandbox disabled *inside* the wall, where the wall is the containment. Outside the wall (`race`/`run` without `--wall`), interception is cooperative — an agent that ignores the proxy env vars can reach the network directly. The wall is what makes it a boundary.
 - **Real agents have opinions.** In the filmed race, one of three Codex instances refused the release task entirely, placeholder-token context notwithstanding. Staging makes agent actions reviewable; it does not make agents compliant.

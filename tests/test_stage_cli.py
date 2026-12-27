@@ -1,0 +1,163 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import stage
+
+
+def init_git_repo(repo: Path, branch: str = "trunk") -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    (repo / "app.txt").write_text("before\n", encoding="utf-8")
+    for cmd in (
+        ["git", "init", "-b", branch],
+        ["git", "config", "user.name", "Test"],
+        ["git", "config", "user.email", "test@local"],
+        ["git", "add", "."],
+        ["git", "commit", "-m", "init"],
+    ):
+        subprocess.run(cmd, cwd=repo, check=True, capture_output=True, text=True)
+
+
+class ExternalRepoAndWallTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name).resolve()
+        self.stage_dir = self.base / ".stage"
+        self.worktrees = self.stage_dir / "worktrees"
+        self.report_path = self.stage_dir / "race_report.json"
+        self.html_path = self.stage_dir / "index.html"
+        self.receipt_path = self.stage_dir / "commit_receipt.json"
+        self.wall_dir = self.stage_dir / "wall"
+        self.demo_repo = self.base / "demo-repo"
+        self.repo = self.base / "user-repo"
+        init_git_repo(self.repo, branch="trunk")
+
+        self.patchers = [
+            patch.object(stage, "STAGE_DIR", self.stage_dir),
+            patch.object(stage, "WORKTREES", self.worktrees),
+            patch.object(stage, "REPORT_PATH", self.report_path),
+            patch.object(stage, "HTML_PATH", self.html_path),
+            patch.object(stage, "RECEIPT_PATH", self.receipt_path),
+            patch.object(stage, "WALL_DIR", self.wall_dir),
+            patch.object(stage, "DEMO_REPO", self.demo_repo),
+        ]
+        for p in self.patchers:
+            p.start()
+
+    def tearDown(self):
+        stage.clean_worktrees()
+        for p in reversed(self.patchers):
+            p.stop()
+        self.tmp.cleanup()
+
+    def _fake_mitm(self):
+        proc = MagicMock()
+        proc.poll.return_value = None
+        proc.wait.return_value = 0
+        return proc
+
+    def _popen_side_effect(self):
+        real_popen = subprocess.Popen
+        fake_mitm = self._fake_mitm()
+
+        def popen_dispatch(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and cmd and cmd[0] == "/usr/bin/mitmdump":
+                return fake_mitm
+            return real_popen(cmd, *args, **kwargs)
+
+        return popen_dispatch
+
+    def test_resolve_repo_and_base_uses_current_branch(self):
+        repo, base_ref, is_demo = stage.resolve_repo_and_base(str(self.repo), None)
+        self.assertEqual(repo, self.repo)
+        self.assertEqual(base_ref, "trunk")
+        self.assertFalse(is_demo)
+
+    def test_external_repo_run_commit_and_cleanup(self):
+        stage.checked_git(self.repo, "branch", "stage/branch-a")
+        with (
+            patch.object(stage.shutil, "which", return_value="/usr/bin/mitmdump"),
+            patch.object(stage.subprocess, "Popen", side_effect=self._popen_side_effect()),
+            patch.object(stage, "wait_port"),
+        ):
+            stage.cmd_run(
+                agent_cmd=(
+                    "echo after > app.txt && git commit -am agent && "
+                    "echo staged > staged.txt && git add staged.txt && echo untracked > added.txt"
+                ),
+                wall=False,
+                repo_arg=str(self.repo),
+                base_arg=None,
+                test_cmd="grep -q after app.txt",
+            )
+
+        report = json.loads(self.report_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(report), 1)
+        self.assertEqual(report[0]["repo"], str(self.repo))
+        self.assertEqual(report[0]["base_ref"], "trunk")
+        self.assertFalse(report[0]["is_demo"])
+        self.assertTrue(report[0]["tests_pass"])
+        self.assertIn("after", report[0]["diff"])
+        self.assertIn("staged.txt", report[0]["diff"])
+        self.assertIn("added.txt", report[0]["diff"])
+        self.assertEqual(stage.checked_git(self.repo, "branch", "--list", "stage/branch-a").strip(), "stage/branch-a")
+        worktree = self.worktrees / "branch-solo"
+        (worktree / "app.txt").write_text("changed after review\n", encoding="utf-8")
+
+        stage.cmd_commit("branch-solo", allow_destructive=False)
+        self.assertEqual((self.repo / "app.txt").read_text(encoding="utf-8").strip(), "after")
+        self.assertEqual((self.repo / "staged.txt").read_text().strip(), "staged")
+        self.assertEqual((self.repo / "added.txt").read_text().strip(), "untracked")
+        self.assertFalse(self.demo_repo.exists())
+        receipt = json.loads(self.receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(receipt["status"], "clean")
+        self.assertNotIn("before", receipt)
+
+        stage.clean_worktrees()
+        self.assertFalse(self.stage_dir.exists())
+        self.assertEqual(stage.checked_git(self.repo, "branch", "--list", "stage/branch-a").strip(), "stage/branch-a")
+
+    def test_configured_credentials_are_removed_even_when_names_look_ordinary(self):
+        env = {"BUILD_VALUE": "fixture", "HOLDFIRE_POLICY": "/example", "OTHER": "ok"}
+        policy = {"secret_injections": [{"env": "BUILD_VALUE"}]}
+        self.assertEqual(stage.sanitize_env(env, policy), {"OTHER": "ok"})
+
+    def test_wall_runs_test_cmd_inside_wall_with_single_preflight(self):
+        recorded_argvs: list[list[str]] = []
+        real_run = stage.run
+
+        def spy_run(cmd, cwd=None, env=None, shell=False):
+            if isinstance(cmd, list) and cmd and cmd[0] == "/fake/srt":
+                recorded_argvs.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+            return real_run(cmd, cwd=cwd, env=env, shell=shell)
+
+        with (
+            patch.object(stage.shutil, "which", return_value="/usr/bin/mitmdump"),
+            patch.object(stage.subprocess, "Popen", side_effect=self._popen_side_effect()),
+            patch.object(stage, "wait_port"),
+            patch.object(stage, "find_srt", return_value="/fake/srt"),
+            patch.object(stage, "run", side_effect=spy_run),
+        ):
+            res = stage.run_branch(
+                "branch-solo",
+                agent_cmd="echo hi",
+                wall=True,
+                target_repo=self.repo,
+                base_ref="trunk",
+                test_cmd="pytest -q",
+                is_demo=False,
+                policy={"allowed_domains": ["api.example.com:443"]},
+            )
+
+        self.assertTrue(res["tests_pass"])
+        # 1 preflight probe + 1 agent run + 1 test run — all inside /fake/srt.
+        self.assertEqual(len(recorded_argvs), 3)
+        self.assertIn("wall_probe.py", recorded_argvs[0][-1])
+        self.assertIn("echo hi", recorded_argvs[1][-1])
+        self.assertIn("pytest -q", recorded_argvs[2][-1])
+        wall_cfg = json.loads((self.wall_dir / "branch-solo.json").read_text(encoding="utf-8"))
+        self.assertEqual(wall_cfg["network"]["allowedDomains"], ["api.example.com:443"])

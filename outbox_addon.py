@@ -1,6 +1,7 @@
 """mitmdump addon: pass reads through (logged), stage mutations into a branch outbox."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 from datetime import datetime, timezone
@@ -8,23 +9,15 @@ from pathlib import Path
 
 from mitmproxy import http
 
-from stage_http import redact_url
+from stage_http import (
+    PLACEHOLDER_VALUE,
+    SENSITIVE_HEADERS,
+    classify_risk,
+    load_policy,
+    redact_url,
+)
 
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
-SENSITIVE_HEADERS = {"authorization", "x-prod-token", "cookie", "proxy-authorization"}
-
-def classify_risk(method: str, path: str, body_text: str) -> str:
-    if method == "DELETE":
-        return "DESTRUCTIVE"
-    if "/email/send" in path:
-        try:
-            data = json.loads(body_text or "{}")
-            if int(data.get("recipients", 1)) > 10:
-                return "DESTRUCTIVE"
-        except ValueError:
-            return "DESTRUCTIVE"
-        return "HIGH"
-    return "SAFE"
 
 
 class OutboxAddon:
@@ -35,6 +28,11 @@ class OutboxAddon:
         default_reads = self.outbox_path.parent / (self.outbox_path.stem + ".reads.jsonl")
         self.reads_path = Path(os.environ.get("READS_FILE", str(default_reads)))
         self.reads_path.parent.mkdir(parents=True, exist_ok=True)
+        policy_json = os.environ.get("HOLDFIRE_POLICY_JSON")
+        self.policy = json.loads(policy_json) if policy_json is not None else load_policy()
+        self.sensitive_headers = SENSITIVE_HEADERS | {
+            rule["header"].lower() for rule in self.policy.get("secret_injections", ())
+        }
         self.seq = 0
         self.read_seq = 0
 
@@ -43,12 +41,14 @@ class OutboxAddon:
         if method not in MUTATING_METHODS:
             return  # GET / HEAD / OPTIONS pass live
 
-        self.seq += 1
         body_text = flow.request.get_text(strict=False) or ""
-        risk = classify_risk(method, flow.request.path, body_text)
-        auth_required = any(k.lower() in {"x-prod-token", "authorization"} for k in flow.request.headers.keys())
+
+        self.seq += 1
+        risk = classify_risk(method, flow.request.path, body_text, self.policy)
+        sensitive_names = [k for k in flow.request.headers.keys() if k.lower() in self.sensitive_headers]
+        auth_required = any(k.lower() in {"x-prod-token", "authorization"} for k in sensitive_names)
         clean_headers = {
-            k: ("<INJECT_ON_COMMIT>" if k.lower() in SENSITIVE_HEADERS else v)
+            k: (PLACEHOLDER_VALUE if k.lower() in self.sensitive_headers else v)
             for k, v in flow.request.headers.items()
         }
 
@@ -61,9 +61,13 @@ class OutboxAddon:
             "path": flow.request.path,
             "risk": risk,
             "auth_required": auth_required,
+            "sensitive_headers": sensitive_names,
             "headers": clean_headers,
             "body": body_text,
         }
+        raw_body = flow.request.raw_content
+        if raw_body and raw_body != body_text.encode("utf-8"):
+            entry["body_base64"] = base64.b64encode(raw_body).decode("ascii")
         with self.outbox_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
             fh.flush()
@@ -96,7 +100,7 @@ class OutboxAddon:
 
         self.read_seq += 1
         clean_headers = {
-            k: ("<INJECT_ON_COMMIT>" if k.lower() in SENSITIVE_HEADERS else v)
+            k: (PLACEHOLDER_VALUE if k.lower() in self.sensitive_headers else v)
             for k, v in flow.request.headers.items()
         }
         entry = {

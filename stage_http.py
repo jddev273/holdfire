@@ -1,17 +1,92 @@
-"""HTTP readback, replay, and URL display rules shared by the host and proxy."""
+"""HTTP readback, replay, policy, and URL display rules shared by the host and proxy."""
 from __future__ import annotations
 
+import base64
+import fnmatch
 import http.client
 import json
+import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
+from typing import Mapping
 
 # Staged URLs are kept raw for replay. Read logs and displays redact values.
 REDACT_PARAMS = {
     "token", "api_key", "apikey", "key", "secret", "password", "passwd",
     "auth", "signature", "sig", "session", "access_token", "id_token",
 }
+
+SENSITIVE_HEADERS = {"authorization", "x-prod-token", "cookie", "proxy-authorization"}
+SKIP_REPLAY_HEADERS = {
+    "host", "content-length", "connection", "transfer-encoding",
+    "accept-encoding", "proxy-connection", "keep-alive", "te", "trailer", "upgrade",
+}
+PLACEHOLDER_VALUE = "<INJECT_ON_COMMIT>"
+
+
+def load_policy(policy_path: str | Path | None = None) -> dict:
+    """Read and validate the host's policy before launching the proxy."""
+    raw_path = policy_path or os.environ.get("HOLDFIRE_POLICY")
+    if not raw_path:
+        return {}
+    path = Path(raw_path).expanduser()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Holdfire policy must be a JSON object: {path}")
+    if data.get("allow_graphql_queries"):
+        raise ValueError("GraphQL passthrough is unavailable. All GraphQL POST requests are staged.")
+    for key in ("allowed_domains", "destructive_methods", "destructive_paths", "high_risk_paths"):
+        if key in data and (not isinstance(data[key], list) or not all(
+            isinstance(value, str) and value for value in data[key]
+        )):
+            raise ValueError(f"Policy {key} must be a list of nonempty strings.")
+    rules = data.get("secret_injections", [])
+    if not isinstance(rules, list):
+        raise ValueError("Policy secret_injections must be a list.")
+    for rule in rules:
+        if not isinstance(rule, dict) or not all(isinstance(rule.get(key), str) for key in ("host", "env", "header")):
+            raise ValueError("Each secret injection requires host, env, and header strings.")
+        if (not re.fullmatch(r"[a-zA-Z0-9.-]+", rule["host"])
+                or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", rule["env"])
+                or not re.fullmatch(r"[a-zA-Z0-9!#$%&'*+.^_`|~-]+", rule["header"])
+                or rule["header"].lower() in SKIP_REPLAY_HEADERS
+                or not isinstance(rule.get("prefix", ""), str)):
+            raise ValueError("Invalid replay credential rule. Use an exact HTTPS host and a valid header and env name.")
+    return data
+
+
+class NoReplayRedirects(urllib.request.HTTPRedirectHandler):
+    """Require any new destination to be separately staged and reviewed."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def classify_risk(method: str, path: str, body_text: str, policy: Mapping | None = None) -> str:
+    """Classify an outbound mutation using built-in defaults plus optional policy rules."""
+    upper = method.upper()
+    policy = policy or {}
+    destructive_methods = {m.upper() for m in policy.get("destructive_methods", ("DELETE",))}
+    if upper in destructive_methods:
+        return "DESTRUCTIVE"
+    for pattern in policy.get("destructive_paths", ()):
+        if pattern in path or fnmatch.fnmatch(path, pattern):
+            return "DESTRUCTIVE"
+    if "/email/send" in path:
+        try:
+            data = json.loads(body_text or "{}")
+            if not isinstance(data, dict) or int(data.get("recipients", 1)) > 10:
+                return "DESTRUCTIVE"
+        except (ValueError, TypeError):
+            return "DESTRUCTIVE"
+        return "HIGH"
+    for pattern in policy.get("high_risk_paths", ()):
+        if pattern in path or fnmatch.fnmatch(path, pattern):
+            return "HIGH"
+    return "SAFE"
 
 
 def redact_url(url: str) -> str:
@@ -54,15 +129,85 @@ def format_prod_state(state: dict | None) -> str:
     )
 
 
+def build_replay_headers(
+    item: Mapping,
+    prod_secret: str,
+    policy: Mapping | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    demo_url: str | None = "http://127.0.0.1:9001",
+) -> dict[str, str]:
+    """Preserve safe original headers and inject host-side credentials at replay time."""
+    rules = (policy or {}).get("secret_injections", ())
+    sensitive = SENSITIVE_HEADERS | {rule["header"].lower() for rule in rules}
+    connection_headers = {
+        part.strip().lower()
+        for key, value in (item.get("headers") or {}).items() if key.lower() == "connection"
+        for part in value.split(",")
+    }
+    headers: dict[str, str] = {}
+    has_content_type = False
+    for key, value in (item.get("headers") or {}).items():
+        lower = key.lower()
+        if lower in (SKIP_REPLAY_HEADERS | sensitive | connection_headers):
+            continue
+        if value == PLACEHOLDER_VALUE:
+            continue
+        headers[key] = str(value)
+        if lower == "content-type":
+            has_content_type = True
+    if not has_content_type and (item.get("body") or item.get("headers") is None):
+        headers["Content-Type"] = "application/json"
+
+    url = urllib.parse.urlsplit(item["url"])
+    if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+        raise ValueError("Replay requires an HTTP(S) URL without embedded credentials.")
+    host_env = env if env is not None else os.environ
+    injected = False
+    for rule in rules:
+        if url.hostname.lower() != rule["host"].lower():
+            continue
+        if url.scheme != "https" or url.port not in (None, 443):
+            raise ValueError("Replay credentials require the configured HTTPS origin on port 443.")
+        secret_val = host_env.get(rule["env"])
+        if not secret_val:
+            raise ValueError(f"Missing replay credential env var: {rule['env']}")
+        value = f"{rule.get('prefix', '')}{secret_val}"
+        if "\r" in value or "\n" in value:
+            raise ValueError(f"Invalid value for replay credential env var: {rule['env']}")
+        value.encode("latin-1")
+        headers[rule["header"]] = value
+        injected = True
+
+    if demo_url and not injected and item.get("auth_required"):
+        target = urllib.parse.urlsplit(demo_url)
+        if url.hostname in ("127.0.0.1", "localhost", "::1") and (
+            url.scheme, url.hostname, url.port
+        ) == (target.scheme, target.hostname, target.port):
+            headers["X-Prod-Token"] = prod_secret
+    return headers
+
+
+def replay_body(item: Mapping) -> bytes | None:
+    if "body_base64" in item:
+        return base64.b64decode(item["body_base64"], validate=True)
+    return item["body"].encode("utf-8") if item["body"] else None
+
+
 def replay_action(
-    direct: urllib.request.OpenerDirector, item: dict, action: dict, prod_secret: str,
+    direct: urllib.request.OpenerDirector,
+    item: dict,
+    action: dict,
+    prod_secret: str,
+    policy: Mapping | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    demo_url: str | None = "http://127.0.0.1:9001",
 ) -> None:
-    headers = {"Content-Type": "application/json"}
-    if item.get("auth_required"):
-        headers["X-Prod-Token"] = prod_secret
-    data = item["body"].encode("utf-8") if item["body"] else None
+    headers = build_replay_headers(item, prod_secret, policy=policy, env=env, demo_url=demo_url)
+    data = replay_body(item)
     req = urllib.request.Request(item["url"], data=data, headers=headers, method=item["method"])
-    description = f"{action['method']} {action['path']}"
+    description = f"{action['method']} {action.get('destination', action['path'])}"
     try:
         with direct.open(req, timeout=10) as resp:
             action.update(outcome="confirmed", http_status=resp.status)
