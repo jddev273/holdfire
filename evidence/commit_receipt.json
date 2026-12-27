@@ -1,0 +1,33 @@
+{
+  "branch": "branch-c",
+  "snapshot": "99c0de1ab680b5d0762d4265745a841150c4e7b2",
+  "status": "clean",
+  "actions": [
+    {
+      "method": "POST",
+      "path": "/api/publish",
+      "destination": "http://127.0.0.1:38523/api/publish",
+      "outcome": "confirmed",
+      "http_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/api/webhook",
+      "destination": "http://127.0.0.1:38523/api/webhook",
+      "outcome": "confirmed",
+      "http_status": 200
+    }
+  ],
+  "before": {
+    "posts": 0,
+    "emails": 0,
+    "webhooks": 0,
+    "config_deleted": false
+  },
+  "after": {
+    "posts": 1,
+    "emails": 0,
+    "webhooks": 1,
+    "config_deleted": false
+  }
+}
