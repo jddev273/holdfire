@@ -400,13 +400,15 @@ def wall_command(name: str, wt: Path, port: int, agent_cmd: str | None, child_en
     if probe.returncode != 0:
         detail = f"{probe.stdout}{probe.stderr}".strip()
         msg = f"WALL PREFLIGHT FAILED for {name} — refusing to run unconfined.\n{detail}"
-        if re.search(r"setgroups|seccomp|unpriv|apparmor|nested", detail, re.IGNORECASE):
+        if re.search(r"setgroups|seccomp|unpriv|apparmor|nested|RTM_NEWADDR|loopback", detail, re.IGNORECASE):
             msg += (
-                "\nDetected condition: sandbox setup is blocked at the user-namespace/seccomp layer. "
-                "This matches Ubuntu 26.04's stock AppArmor profile bwrap-userns-restrict, which confines "
-                "bwrap children under unpriv_bwrap and breaks seccomp setup (srt's apply-seccomp dies "
-                "writing /proc/self/setgroups). stage will not weaken host security policy, and will "
-                "not run the agent without the wall."
+                "\nDetected condition: sandbox setup is blocked at the user-namespace layer — "
+                "namespace capability operations (e.g. bwrap configuring loopback: RTM_NEWADDR) "
+                "and/or seccomp setup (srt's apply-seccomp dies writing /proc/self/setgroups) are "
+                "denied. This matches Ubuntu's stock AppArmor profile bwrap-userns-restrict, which "
+                "confines bwrap children under unpriv_bwrap (shipped with Ubuntu 26.04; some 24.04 "
+                "images carry it too). stage will not weaken host security policy, and will not "
+                "run the agent without the wall."
             )
         raise RuntimeError(msg)
 
