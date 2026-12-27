@@ -32,7 +32,7 @@ Three parallel **Claude Code `2.1.358`** (`anthropic/claude-haiku-5.5`) runs ins
 | Environment | Status |
 |---|---|
 | **Windows 10/11 via WSL2 (Ubuntu)** | **Supported — primary environment, fully tested.** The entire proof suite ran here. Prerequisite: your repo lives on the WSL/Linux filesystem (e.g. `~/project`), **not** on `/mnt/c` — cross-filesystem access is slow and degrades worktree behaviour. |
-| **Linux (Ubuntu, native)** | Supported where wall preflight passes. Some stock 24.04 images and stock 26.04 restrict the wall’s sandbox helper. The tested Ubuntu runners exercised the named refusal and then ran the proof suite with an adjusted CI profile (see *Platform notes*). |
+| **Linux (Ubuntu, native)** | Supported where wall preflight passes. Some stock 24.04 images and stock 26.04 restrict the wall’s sandbox helper. The tested Ubuntu runners ran the proof suite on the stock profile where preflight passed, and with an adjusted CI profile where it refused (see *Platform notes*). |
 | **macOS (Apple Silicon and Intel)** | Supported via `srt`'s Seatbelt backend; the full proof suite runs on both architectures in CI (GitHub Actions) on every push. |
 | **Native Windows (PowerShell/CMD, no WSL2)** | **Not supported in v0.1.** The confinement backend depends on Linux primitives (bubblewrap + network namespaces via `srt`; Seatbelt on macOS). A native Windows backend would be separate work and is not implied anywhere in this repo. |
 
@@ -40,7 +40,7 @@ Windows via WSL2: supported and tested. Native Windows: not yet.
 
 ### Platform notes
 
-**Ubuntu 26.04 (stock AppArmor).** Ubuntu 26.04 ships an AppArmor profile (`bwrap-userns-restrict`) that confines bubblewrap children under `unpriv_bwrap`, which breaks the seccomp setup Holdfire’s wall depends on. Holdfire detects this before anything runs: the preflight probe reads its own confinement state, and the run refuses with the condition named rather than starting degraded or crashing obscurely. Holdfire leaves your host’s security policy unchanged; Ubuntu documents a profile option for restoring user-namespace functionality to `bwrap` if you choose to configure it. Some Ubuntu 24.04 images also refuse at preflight. The pinned 24.04 and 26.04 runners have both needed a profile adjustment on the throwaway runner to run the full suite.
+**Ubuntu 26.04 (stock AppArmor).** Ubuntu 26.04 ships an AppArmor profile (`bwrap-userns-restrict`) that confines bubblewrap children under `unpriv_bwrap`, which breaks the seccomp setup Holdfire’s wall depends on. Holdfire detects this before anything runs: the preflight probe reads its own confinement state, and the run refuses with the condition named rather than starting degraded or crashing obscurely. Holdfire leaves your host’s security policy unchanged; Ubuntu documents a profile option for restoring user-namespace functionality to `bwrap` if you choose to configure it. Some Ubuntu 24.04 images also refuse at preflight. The 26.04 runner needs a profile adjustment on the throwaway runner to run the full suite. The 24.04 runner needs one only when its stock profile refuses at preflight.
 
 ## Quickstart
 
@@ -84,12 +84,13 @@ For an experimental run against a local Git repository, pass `--repo`, an agent 
 ./holdfire run --wall \
   --repo ~/my-project \
   --test-cmd "pytest -q" \
-  --policy holdfire.policy.json \
   --agent-cmd 'codex exec "Fix the failing test and open a release note"'
 ./holdfire commit branch-solo
 ```
 
-External `--repo --wall` runs do not require `prod_server.py` (preflight uses an ephemeral loopback probe and defaults `allowed_domains` to standard LLM API hosts when `--policy` is omitted). When `--wall` is enabled, `--test-cmd` runs **inside the same confinement wall** as the agent before the branch proxy exits. Pass `--files-only` to `holdfire commit` to apply the reviewed code snapshot without replaying staged actions.
+To control which hosts the agent may reach and which credentials replay injects, save the policy JSON below as `holdfire.policy.json` and add `--policy holdfire.policy.json` to the run command.
+
+External `--repo --wall` runs do not require `prod_server.py` (preflight uses an ephemeral loopback probe and defaults `allowed_domains` to standard LLM API hosts whenever the policy does not set it). When `--wall` is enabled, `--test-cmd` runs **inside the same confinement wall** as the agent before the branch proxy exits. Pass `--files-only` to `holdfire commit` to apply the reviewed code snapshot without replaying staged actions.
 
 An optional policy JSON supports:
 
@@ -166,7 +167,7 @@ Interception needs a CA the branch process trusts. The scope is narrow and worth
 
 - **Read-after-write is unsolved — and it is the common hard case.** If step 5 of an agent's work needs the real response of step 4's staged write, a synthetic `202` won't save it. The canonical failure is a chained workflow: *open a draft PR → take the PR number from the response → comment on that PR → post the link to Slack.* Steps 2–4 all depend on a server-assigned ID the staged step never produced, so the chain is planned against a fiction. Fire-and-forget actions (publish, notify, delete) stage cleanly; chained, ID-dependent workflows are not solved here.
 - **GraphQL POST requests are staged.** This includes GraphQL reads, so workflows that depend on live GraphQL responses can stall.
-- **Each review can be approved once.** Commit claims the review before merging and replaying. The receipt in `.stage/index.html` and `.stage/commit_receipt.json` records each replay outcome and the mock service counters observed before and after. Files merge first, then actions replay in order. If a request fails, replay stops and the receipt lists the actions that were never attempted. If a request was sent without a response, its delivery remains unknown. A repeat commit never resends actions from that review.
+- **Each review can be approved once.** Commit claims the review before merging and replaying. The receipt in `.stage/index.html` and `.stage/commit_receipt.json` records each replay outcome and the service counters observed before and after. Files merge first, then actions replay in order. If a request fails, replay stops and the receipt lists the actions that were never attempted. If a request was sent without a response, its delivery remains unknown. A repeat commit never resends actions from that review.
 - **The destructive flag is a backstop, not a guarantee.** A heuristic classifier flags DELETEs and bulk sends as `DESTRUCTIVE`, and commit refuses those branches without an explicit override. But covered requests are staged regardless of their label — the flag only governs the extra warning. A harmful `PUT` labelled `SAFE` still sits in the outbox in front of you; the review is the protection, the flag is a highlight.
 - **The demo's "production" is a mock server** on localhost, by design. For real APIs, pass `--policy` with `allowed_domains` and `secret_injections` (replay headers are preserved; matching host credentials are read from host env vars only at commit time). For the bundled demo, the staging mechanism is real and the mock target keeps the demo $0.
 - **The agent's own traffic rides along.** A real agent's API calls pass through the tunnel unlogged and unstaged (they're how it thinks), and its read requests *are* logged — including any file downloads its runtime makes. All captured reads appear in the diff, including runtime downloads.
