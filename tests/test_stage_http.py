@@ -203,3 +203,21 @@ class CheckerFixTests(unittest.TestCase):
         action = {"method": "POST", "path": "/x", "destination": "https://api.example.com/x"}
         replay_action(MagicMock(), item, action, "secret", demo_url=None)
         self.assertEqual(action["outcome"], "error_not_sent")
+
+    def test_recipient_count_numeric_string_and_float(self):
+        self.assertEqual(
+            classify_risk("POST", "/email/send", json.dumps({"recipients": "500"})),
+            "DESTRUCTIVE",
+        )
+        self.assertEqual(
+            classify_risk("POST", "/email/send", json.dumps({"recipients": 10.9})),
+            "DESTRUCTIVE",
+        )
+        self.assertEqual(
+            classify_risk("POST", "/email/send", json.dumps({"recipients": 10})),
+            "HIGH",
+        )
+        self.assertEqual(
+            classify_risk("POST", "/email/send", json.dumps({"recipients": "many"})),
+            "DESTRUCTIVE",
+        )

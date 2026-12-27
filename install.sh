@@ -1,20 +1,7 @@
 #!/usr/bin/env bash
-# Holdfire dependency setup.
-#
-# PLATFORM SUPPORT (exactly as tested, no more):
-#   Windows 10/11 via WSL2 (Ubuntu) — SUPPORTED, primary, fully tested.
-#     Your repo must live on the WSL/Linux filesystem (~/...), not /mnt/c.
-#   Linux (Ubuntu, native)          — supported, same code path as WSL2.
-#   macOS (Apple Silicon + Intel)   — supported via srt's Seatbelt backend;
-#                                     the proof suite runs in CI on both.
-#   Native Windows (PowerShell/CMD, no WSL2) — NOT supported in v0.1.
-#     The confinement backend needs Linux primitives (bubblewrap/network
-#     namespaces via srt); there is no native Windows backend.
-#
-# Installs everything the demo needs into user-local locations (no sudo):
-#   uv + mitmproxy (the Outbox proxy), Node + srt (the confinement wall),
-#   socat, bubblewrap, and ripgrep on Linux when missing.
-# The mock-agent race is run by demo.sh.
+# Holdfire dependency setup. Installs uv + mitmproxy, Node + srt, and (on
+# Linux, when missing) socat/bubblewrap/ripgrep into user-local locations,
+# no sudo. Platform support: see README. The demo is run by demo.sh.
 set -euo pipefail
 cd "$(dirname "$0")"
 START=$SECONDS
@@ -120,11 +107,9 @@ extract_deb() {  # $1 = package, $2 = binary to check afterwards
 extract_deb socat socat
 extract_deb bubblewrap bwrap
 extract_deb ripgrep rg
-# Note: an extracted bwrap lacks any privileges the packaged binary carries
-# (distro packages set file capabilities at install time; a .deb extraction
-# cannot). If the wall preflight fails with bwrap errors on your machine,
-# installing the distro package (sudo apt install bubblewrap) is the fix —
-# the extraction is a fallback, not the preferred route.
+# An extracted bwrap lacks the packaged binary's file capabilities. If wall
+# preflight fails with bwrap errors, install the distro package
+# (sudo apt install bubblewrap) and re-run.
 fi
 
 if [ "$#" -eq 0 ]; then

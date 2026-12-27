@@ -6,6 +6,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 from mitmproxy import http
 
@@ -31,11 +32,13 @@ class OutboxAddon:
         self.reads_path.parent.mkdir(parents=True, exist_ok=True)
         policy_json = os.environ.get("HOLDFIRE_POLICY_JSON")
         self.policy = json.loads(policy_json) if policy_json is not None else load_policy()
-        from urllib.parse import urlparse
-
-        prod = urlparse(os.environ.get("PROD_URL", "http://127.0.0.1:9001"))
+        prod_url = os.environ.get("PROD_URL", "http://127.0.0.1:9001")
+        prod = urlparse(prod_url)
         self.prod_host = prod.hostname or ""
-        self.prod_port = prod.port
+        try:
+            self.prod_port = prod.port
+        except ValueError:
+            raise ValueError(f"PROD_URL has an invalid port: {prod_url!r}") from None
         self.sensitive_headers = SENSITIVE_HEADERS | {
             rule["header"].lower() for rule in self.policy.get("secret_injections", ())
         }
@@ -45,7 +48,7 @@ class OutboxAddon:
     def request(self, flow: http.HTTPFlow) -> None:
         method = flow.request.method.upper()
         if method not in MUTATING_METHODS:
-            return  # GET / HEAD / OPTIONS pass live
+            return
 
         body_text = flow.request.get_text(strict=False) or ""
 

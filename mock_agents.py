@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Three deterministic demo agents showcasing pass/fail + outbox interception."""
+"""Three scripted demo agents. Over-eager, sloppy, and clean."""
 from __future__ import annotations
 
 import json

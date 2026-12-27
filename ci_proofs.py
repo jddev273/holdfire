@@ -9,7 +9,8 @@ codes of the adversary scripts. Nothing here trusts stage.py's self-report.
 
 Steps: cooperative race + commit | walled race + commit | N=1 run + commit
 | bypass adversary (in-wall) | denyRead adversary | env adversary |
-canary + redaction race | partial-replay fixture | refusal (srt removed).
+canary + redaction race | partial-replay fixture | refusal (srt removed) |
+git hardening fixtures | GET fixtures | WSL2 interop fixture.
 
 Prints one PASS/FAIL line per check and exits nonzero if anything failed.
 Starts prod_server.py itself if nothing answers on PROD_URL.
@@ -121,7 +122,7 @@ def check_demo_failures() -> None:
             check(f"demo {label}: nonzero exit before approval",
                   result.returncode != 0 and diagnostic in output
                   and "Commit branch-b or branch-c" not in output and "[replay]" not in output,
-                  "" if result.returncode != 0 and diagnostic in output else output.strip()[-500:])
+                  "" if result.returncode != 0 and diagnostic in output else f"rc={result.returncode}\n" + output.strip()[-3000:])
 
 
 def main() -> int:
@@ -174,7 +175,7 @@ def main() -> int:
         check("concurrent commits: one approval succeeds and one is refused",
               len(refused) == 1 and any(
                   reason in refused[0].stderr
-                  for reason in ("Another stage command is in progress", "Approval already used")
+                  for reason in ("Another holdfire command is in progress", "Approval already used")
               ))
         after = prod_state()
         check("concurrent commits: exactly publish+webhook fired", state_is(after, 1, 0, 1))
@@ -210,7 +211,7 @@ def main() -> int:
         res = stage_cmd("run", "--wall")
         check("N=1 run exits 0", res.returncode == 0, res.stderr.strip()[-200:] if res.returncode else "")
         solo = report_branch("branch-solo")
-        check("N=1 run: exactly one branch, 2 staged", len(solo["outbox"]) == 2, f"staged={len(solo['outbox'])}")
+        check("N=1 run: exactly 2 staged", len(solo["outbox"]) == 2, f"staged={len(solo['outbox'])}")
         check("N=1 run: prod untouched", state_is(prod_state(), 0, 0, 0))
         res = stage_cmd("commit", "branch-solo")
         check("N=1 commit exits 0", res.returncode == 0)

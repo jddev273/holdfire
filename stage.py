@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal orchestrator for Branch -> Race -> Diff -> Commit."""
+"""Orchestrator for staged agent runs. Branch, run, review, commit."""
 from __future__ import annotations
 
 import argparse
@@ -67,19 +67,13 @@ DEFAULT_DENY_READ = [
     "~/.kube",
 ]
 
-# Environment hygiene for branch processes: the agent
-# inherits the user's environment MINUS credential-shaped variables. A
-# variable is stripped when its name contains one of ENV_STRIP_MARKERS or
-# appears in ENV_STRIP_NAMES. SSH_AUTH_SOCK is named explicitly: its value
-# is a filesystem path, not a secret, but an agent that knows the path can
-# ask the host ssh-agent to sign with the user's real keys — the exact
-# credential the wall exists to keep out of the branch. (It also matches
-# the AUTH marker; the explicit name keeps the intent unmissable.)
-# stage.py's own injected variables — proxy settings, CA bundle pointers,
-# the PROD_TOKEN placeholder, OUTBOX_* — are applied AFTER sanitization
-# (see branch_child_env) and are never stripped. ENV_ALLOWLIST holds exact
-# names exempted from stripping; it is empty by default and should stay
-# near-empty: every entry is a credential deliberately handed to agents.
+# Branch env is sanitized by sanitize_env: credential-named variables and
+# values with URL-embedded credentials are stripped. SSH_AUTH_SOCK is named
+# explicitly because an agent that knows the socket path can ask the host
+# ssh-agent to sign with the user's real keys. stage.py's own variables are
+# applied after sanitization and are never stripped. ENV_ALLOWLIST holds
+# exact names exempted from stripping; it is empty by default and should
+# stay near-empty: every entry is a credential deliberately handed to agents.
 ENV_STRIP_MARKERS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "AUTH")
 ENV_STRIP_NAMES = {"SSH_AUTH_SOCK", "HOLDFIRE_POLICY", "HOLDFIRE_POLICY_JSON"}
 ENV_ALLOWLIST: set[str] = set()
@@ -89,12 +83,7 @@ URL_CREDENTIAL_VALUE = re.compile(r"://[^/\s@]*:[^/\s@]+@")
 
 
 def sanitize_env(env: dict, policy: dict | None = None) -> dict:
-    """Copy of env with credential-shaped variables removed.
-
-    Name-shaped credentials (TOKEN/SECRET/KEY/PASSWORD/AUTH) are stripped by
-    name; a value that embeds credentials in a URL (the
-    postgres://user:password@host shape) is stripped whatever its name is.
-    """
+    """Copy of env with credential-shaped variables removed."""
     protected = {rule["env"] for rule in (policy or {}).get("secret_injections", ())}
     kept = {}
     for name, value in env.items():
@@ -168,14 +157,7 @@ def wait_port(port: int, proc: subprocess.Popen, timeout: float = 10.0) -> None:
 # precedence; beats the repo config, included config files, everything).
 # A branch can plant any of these in git metadata (that class is CVE'd:
 # CVE-2026-55607, CVE-2026-154724); the host must never execute them.
-#   core.hooksPath     — no hooks, anywhere, for orchestrator git ops
-#   core.fsmonitor     — no fsmonitor daemon/command (the CVE vector)
-#   core.pager/editor  — no pager or editor programs
-#   core.sshCommand / core.gitProxy / core.askPass / credential.helper —
-#                        no transport or credential helper programs
-#   protocol.ext.allow — the ext:: transport runs arbitrary commands
-#   commit.gpgsign     — no signing program
-# core.alternateObjectDirectories is data, not code — deliberately untouched.
+# core.alternateObjectDirectories is data, not code. It is left alone.
 GIT_HYGIENE = [
     "-c", "core.hooksPath=/dev/null",
     "-c", "core.fsmonitor=false",
@@ -320,9 +302,7 @@ def find_srt() -> str | None:
 
 
 def deny_read_paths(extra: list[str] | None = None) -> list[str]:
-    """The denyRead list for generated wall settings: DEFAULT_DENY_READ plus
-    STAGE_EXTRA_DENY_READ plus any caller-supplied extras, expanded to
-    absolute paths, keeping only paths that exist on this box."""
+    """The denyRead list for generated wall settings, as absolute paths that exist."""
     raw = list(DEFAULT_DENY_READ)
     raw += os.environ.get("STAGE_EXTRA_DENY_READ", "").split(os.pathsep)
     raw += extra or []
@@ -339,19 +319,15 @@ def deny_read_paths(extra: list[str] | None = None) -> list[str]:
 def git_wall_bundle(name: str, wt: Path, target_repo: Path = DEMO_REPO) -> tuple[list[str], list[str]]:
     """(extra allowWrite, denyWrite) for a branch's git metadata in the wall.
 
-    Worktrees share the main repo's commondir (config, hooks, object store).
-    Inside the wall the agent may write the DATA a local commit needs — its
-    own gitdir, the shared object store, refs, reflogs — but never the
-    files that make git RUN programs or re-interpret the repo: commondir
-    config, hooks, info, packed-refs, main's HEAD and index, the worktree
-    .git pointer file, the gitdir's commondir/gitdir pointers, or any
-    pre-existing ref or reflog other than its own branch's. Objects are
-    content-addressed data; with every pre-existing ref denied, a written
-    object is inert. (The residual: the agent can create NEW ref files in
-    refs/ — creating a ref runs nothing, and stage.py only ever merges the
-    branch it names.) Only existing paths are listed — bwrap cannot bind a
-    missing source. Returns ([], []) when the branch has no gitdir (the
-    adversary harnesses run that way).
+    Worktrees share the main repo's commondir. Inside the wall the agent may
+    write the data a local commit needs, but never the files that make git
+    run programs or re-interpret the repo. Objects are content-addressed
+    data; with every pre-existing ref denied, a written object is inert.
+    (The residual: the agent can create NEW ref files in refs/ — creating a
+    ref runs nothing, and stage.py only ever merges the branch it names.)
+    Only existing paths are listed — bwrap cannot bind a missing source.
+    Returns ([], []) when the branch has no gitdir (the adversary harnesses
+    run that way).
     """
     gitdir = target_repo / ".git" / "worktrees" / name
     commondir = target_repo / ".git"
@@ -448,10 +424,14 @@ def write_wall_settings(
     """
     WALL_DIR.mkdir(parents=True, exist_ok=True)
     prod = urllib.parse.urlparse(PROD_URL)
+    try:
+        _prod_port_value = prod.port
+    except ValueError:
+        raise ValueError(f"PROD_URL has an invalid port: {PROD_URL!r}") from None
     git_allow, git_deny = git_wall_bundle(name, wt, target_repo=target_repo)
     allowed_domains = (policy or {}).get("allowed_domains")
     if not allowed_domains:
-        prod_port = prod.port or (443 if prod.scheme == "https" else 80)
+        prod_port = _prod_port_value or (443 if prod.scheme == "https" else 80)
         allowed_domains = [f"{prod.hostname}:{prod_port}"] if is_demo else list(DEFAULT_EXTERNAL_ALLOWED_DOMAINS)
     domains = list(allowed_domains)
     for dom in extra_allowed_domains or ():
@@ -520,7 +500,7 @@ def prepare_wall(
     *,
     is_demo: bool = True,
 ) -> tuple[str, Path, dict]:
-    """Configure srt and run the preflight probe once. Refuse-don't-degrade."""
+    """Configure srt and run the preflight probe once. Raises if the wall cannot be established."""
     srt = find_srt()
     if not srt:
         raise RuntimeError("wall requested but srt not found — refusing to run unconfined")
@@ -554,13 +534,9 @@ def prepare_wall(
         msg = f"WALL PREFLIGHT FAILED for {name} — refusing to run unconfined.\n{detail}"
         if re.search(r"setgroups|seccomp|unpriv|apparmor|nested|RTM_NEWADDR|loopback", detail, re.IGNORECASE):
             msg += (
-                "\nDetected condition: sandbox setup is blocked at the user-namespace layer — "
-                "namespace capability operations (e.g. bwrap configuring loopback: RTM_NEWADDR) "
-                "and/or seccomp setup (srt's apply-seccomp dies writing /proc/self/setgroups) are "
-                "denied. This matches Ubuntu's stock AppArmor profile bwrap-userns-restrict, which "
-                "confines bwrap children under unpriv_bwrap (shipped with Ubuntu 26.04; some 24.04 "
-                "images carry it too). Holdfire will not weaken host security policy, and will not "
-                "run the agent without the wall."
+                "\nDetected condition: sandbox setup is blocked at the user-namespace layer. "
+                "This matches Ubuntu's stock AppArmor profile bwrap-userns-restrict "
+                "(Ubuntu 26.04; some 24.04 images). See README Platform notes."
             )
         raise RuntimeError(msg)
     return srt, settings, env
@@ -576,9 +552,7 @@ def wall_command(
     target_repo: Path = DEMO_REPO,
     policy: dict | None = None,
 ) -> tuple[list[str], dict]:
-    """Wrap the agent in the srt egress wall. Refuse-don't-degrade:
-    any failure to establish the wall raises instead of falling back to
-    cooperative proxying."""
+    """Wrap the agent in the srt egress wall; raises if the wall cannot be established."""
     srt, settings, env = prepare_wall(
         name, wt, port, child_env, extra_deny, target_repo=target_repo, policy=policy,
     )
@@ -587,12 +561,9 @@ def wall_command(
 
 
 def branch_child_env(port: int, policy: dict | None = None, *, is_demo: bool = True) -> dict:
-    """The environment an agent runs with inside a branch: the user's
-    environment sanitized (sanitize_env), plus stage.py's interception
-    configuration — the branch proxy, the mitm CA bundle pointers (env vars
-    only; the CA is never installed into any OS trust store), and the
-    placeholder prod token. The real credential exists only in the host
-    commit process (cmd_commit), never here."""
+    """The environment an agent runs with inside a branch: sanitized user
+    env plus the branch proxy, CA bundle pointers, and (demo) the
+    placeholder prod token."""
     child_env = sanitize_env(os.environ.copy(), policy)
     # WSL2 interop: the host PATH carries Windows directories (via /mnt/c)
     # whose .exe files Linux can execute through binfmt. Strip them from the
@@ -624,7 +595,6 @@ def branch_child_env(port: int, policy: dict | None = None, *, is_demo: bool = T
 
 
 def resolve_repo_and_base(repo_arg: str | None, base_arg: str | None) -> tuple[Path, str, bool]:
-    """Resolve the target git repository and base branch."""
     if not repo_arg:
         return DEMO_REPO.resolve(), base_arg or "main", True
     target_repo = Path(repo_arg).expanduser().resolve()
@@ -674,6 +644,7 @@ def run_branch(
 
     mitm_proc: subprocess.Popen | None = None
     port = 0
+    last_error: Exception | None = None
     for _attempt in range(3):
         port = free_port()
         mitm_proc = subprocess.Popen(
@@ -692,14 +663,15 @@ def run_branch(
         try:
             wait_port(port, mitm_proc)
             break
-        except RuntimeError:
-            # The port was taken between allocation and bind (a sibling
-            # branch can win that race). Retry on a fresh port rather than
-            # risk talking to another branch's proxy.
+        except (RuntimeError, TimeoutError) as exc:
+            last_error = exc
             mitm_proc.kill()
             mitm_proc = None
+            if "exited early" in str(exc) and "Address already in use" not in str(exc):
+                # The child died for a reason a fresh port cannot fix.
+                raise
     if mitm_proc is None:
-        raise RuntimeError("mitmdump could not bind a local port after 3 attempts")
+        raise RuntimeError(f"mitmdump could not bind a local port after 3 attempts: {last_error}")
 
     effective_test_cmd = test_cmd if test_cmd is not None else (
         shlex.join([sys.executable, "-m", "unittest", "-q"]) if is_demo else None
@@ -772,7 +744,7 @@ def run_branch(
         "diff": diff.rstrip(),
         "outbox": items,
         "reads": reads,
-        "has_destructive": any(i["risk"] == "DESTRUCTIVE" for i in items),
+        "has_destructive": any(i.get("risk") == "DESTRUCTIVE" for i in items),
     }
 
 
@@ -820,7 +792,7 @@ def cmd_race(
     if not is_demo and not agent_cmd:
         raise SystemExit("Pass --agent-cmd when using --repo.")
     if is_demo and not target_repo.exists():
-        raise SystemExit("Run `./holdfire init` first (or pass --repo <path>).")
+        raise SystemExit(f"Run `{CLI_COMMAND} init` first (or pass --repo <path>).")
     try:
         policy = load_policy(policy_path)
     except (OSError, ValueError) as exc:
@@ -828,7 +800,7 @@ def cmd_race(
     clean_worktrees()
     WORKTREES.mkdir(parents=True, exist_ok=True)
     if wall:
-        print("Wall: ON — agents run inside srt confinement; the branch proxy is the only egress.")
+        print("Wall: ON. The branch proxy is the only way out.")
 
     with ThreadPoolExecutor(max_workers=len(DEFAULT_BRANCHES)) as pool:
         try:
@@ -855,14 +827,12 @@ def cmd_run(
     test_cmd: str | None = None,
     policy_path: str | None = None,
 ) -> None:
-    """Single-branch staged run (N=1) — the everyday mode. One branch, one
-    agent, everything it tries to do to the world staged in the outbox.
-    Review the diff, then `./holdfire commit branch-solo`."""
+    """Single-branch staged run (N=1)."""
     target_repo, base_ref, is_demo = resolve_repo_and_base(repo_arg, base_arg)
     if not is_demo and not agent_cmd:
         raise SystemExit("Pass --agent-cmd when using --repo.")
     if is_demo and not target_repo.exists():
-        raise SystemExit("Run `./holdfire init` first (or pass --repo <path>).")
+        raise SystemExit(f"Run `{CLI_COMMAND} init` first (or pass --repo <path>).")
     try:
         policy = load_policy(policy_path)
     except (OSError, ValueError) as exc:
@@ -870,7 +840,7 @@ def cmd_run(
     clean_worktrees()
     WORKTREES.mkdir(parents=True, exist_ok=True)
     if wall:
-        print("Wall: ON — agent runs inside srt confinement; the branch proxy is the only egress.")
+        print("Wall: ON. The branch proxy is the only way out.")
 
     try:
         result = run_branch(
@@ -905,7 +875,7 @@ def merge_snapshot(target_repo: Path, base_ref: str, base_commit: str, snapshot:
 
 def cmd_commit(branch: str, allow_destructive: bool, files_only: bool = False) -> None:
     if not REPORT_PATH.exists() or not RECEIPT_PATH.exists():
-        raise SystemExit("Run `./holdfire race` or `./holdfire run` to create a new review.")
+        raise SystemExit(f"Run `{CLI_COMMAND} race` or `{CLI_COMMAND} run` to create a new review.")
 
     previous = json.loads(RECEIPT_PATH.read_text(encoding="utf-8"))
     if previous["status"] != "awaiting_approval":
@@ -966,9 +936,6 @@ def cmd_commit(branch: str, allow_destructive: bool, files_only: bool = False) -
     try:
         merge_snapshot(target_repo, base_ref, base_commit, snapshot)
     except (OSError, RuntimeError) as exc:
-        # Nothing has fired and the files did not merge, so the approval is
-        # NOT consumed: the receipt on disk still says awaiting_approval and
-        # the user can fix the problem and run the commit again.
         raise SystemExit(
             f"Merge failed; the approval was not used and no actions fired. "
             f"Fix the problem and run the commit again. ({exc})"
@@ -1069,7 +1036,7 @@ def main() -> None:
         try:
             fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise SystemExit("Another stage command is in progress.") from None
+            raise SystemExit("Another holdfire command is in progress.") from None
         if args.cmd == "init":
             cmd_init()
         elif args.cmd == "race":

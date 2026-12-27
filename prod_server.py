@@ -121,8 +121,9 @@ class Handler(BaseHTTPRequestHandler):
             # classifier trusts GETs to be side-effect-free, per HTTP
             # semantics — this endpoint exists to measure and document
             # exactly what happens when a service breaks that contract:
-            # the mutation fires live, unstaged. Do not "fix" the fixture;
-            # the gap it demonstrates is real and is labelled as such.
+            # the mutation fires live, unstaged. Do not "fix" the fixture.
+            # It exists to measure what happens when a service breaks that
+            # contract.
             with LOCK:
                 STATE["published_posts"].append({"title": "GET-MUTATION", "via": "GET"})
                 record_event("GET-MUTATION", "state mutated by a GET request (fixture)")

@@ -81,7 +81,7 @@ def render_html(results: list[dict], receipt: dict, prod_url: str, command: str 
         )
 
     return f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Holdfire Race Review</title>
+<html><head><meta charset="utf-8"><title>Holdfire Review</title>
 <style>
   body {{ font-family: ui-monospace, monospace; background:#0b0f14; color:#e5e7eb; margin:20px; }}
   h1 {{ font-size:20px; margin:0 0 6px; }}
@@ -104,7 +104,7 @@ def render_html(results: list[dict], receipt: dict, prod_url: str, command: str 
   .cmd {{ color:#93c5fd; }}
 </style></head>
 <body>
-  <h1>Unified Race Diff — Code + Staged Outbox</h1>
+  <h1>Unified Diff — Code + Staged Outbox</h1>
   <div class="sub">The Outbox shows staged actions. The read log includes query strings with credential-shaped values redacted.</div>
   {render_receipt(receipt)}
   <div class="grid">{"".join(cards)}</div>

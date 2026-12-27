@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Preflight probe, run INSIDE the wall by Holdfire before the agent starts.
 
-Passes (exit 0) only if both hold:
+Passes (exit 0) only if all three hold:
   1. the proxy path works — a GET to prod via the in-wall proxy returns 200;
-  2. direct egress is dead — a raw TCP connection to prod is refused/unreachable.
+  2. direct egress is dead — a raw TCP connection to prod is refused/unreachable;
+  3. on Linux, the payload process itself runs under a seccomp filter.
 Any other outcome exits 1 and Holdfire refuses to run the agent unconfined.
 """
 from __future__ import annotations
@@ -13,7 +14,6 @@ import socket
 import sys
 import urllib.parse
 import urllib.request
-
 from pathlib import Path
 
 # srt injects a NO_PROXY covering loopback into the child env; urllib would
@@ -44,7 +44,12 @@ def main() -> int:
 
     url = urllib.parse.urlparse(PROD)
     try:
-        socket.create_connection((url.hostname, url.port or 80), timeout=5).close()
+        direct_port = url.port
+    except ValueError:
+        print(f"wall-probe: PROD_URL has an invalid port: {PROD!r}", file=sys.stderr)
+        return 1
+    try:
+        socket.create_connection((url.hostname, direct_port or (443 if url.scheme == "https" else 80)), timeout=5).close()
         direct_reached = True
     except OSError:
         direct_reached = False
@@ -68,10 +73,7 @@ def seccomp_check() -> int:
     unpriv_bwrap and apply-seccomp dies writing /proc/self/setgroups —
     the sandbox can start DEGRADED (no filter) instead of failing. A
     probe that only checks 'did a process start' cannot see that; the
-    Seccomp field can. (An earlier version of this probe tried creating
-    a nested user namespace instead: measured on the healthy reference
-    host, the wall's own seccomp filter blocks unshare — the check
-    failed a healthy wall, so it was replaced with this one.)
+    Seccomp field can.
     Non-Linux walls (Seatbelt) have no /proc: skip.
     """
     if sys.platform != "linux":

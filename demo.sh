@@ -12,7 +12,6 @@ if [ -d tools ]; then
 fi
 cd "$workspace"
 
-# Port 0 lets the server reserve a free port as part of binding.
 export PROD_PORT=0
 export PROD_SECRET
 PROD_SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')

@@ -4,7 +4,9 @@ from __future__ import annotations
 import base64
 import fnmatch
 import http.client
+import ipaddress
 import json
+import math
 import os
 import re
 import urllib.error
@@ -19,19 +21,13 @@ REDACT_PARAMS = {
     "auth", "signature", "sig", "session", "access_token", "id_token",
 }
 
-SENSITIVE_HEADERS = {
-    "authorization", "x-prod-token", "cookie", "proxy-authorization",
-    "x-api-key", "api-key", "apikey", "x-auth-token", "x-access-token",
-    "x-session-token", "x-amz-security-token", "x-goog-api-key",
-}
+# Exact names that carry no marker substring. Every other credential header
+# is caught by the shape rule in is_sensitive_header.
+SENSITIVE_HEADERS = {"authorization", "cookie", "proxy-authorization"}
 
 
 def is_sensitive_header(name: str, extra=()) -> bool:
-    """True for headers whose values must never be stored or replayed verbatim.
-
-    The exact list above plus a shape rule: any header name carrying
-    "token", "secret", or "api-key"/"apikey" is treated as a credential.
-    """
+    """True for headers whose values must never be stored or replayed verbatim."""
     lower = name.lower()
     if lower in SENSITIVE_HEADERS or lower in {str(e).lower() for e in extra}:
         return True
@@ -40,22 +36,23 @@ def is_sensitive_header(name: str, extra=()) -> bool:
 
 def is_private_ip(host: str) -> bool:
     """True when host is an IP literal in a loopback, private, or link-local range."""
-    import ipaddress
-
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
     return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
 SKIP_REPLAY_HEADERS = {
     "host", "content-length", "connection", "transfer-encoding",
     "accept-encoding", "proxy-connection", "keep-alive", "te", "trailer", "upgrade",
 }
 PLACEHOLDER_VALUE = "<INJECT_ON_COMMIT>"
+# A send addressed to more recipients than this is gated as DESTRUCTIVE.
+BULK_RECIPIENT_THRESHOLD = 10
 
 
 def load_policy(policy_path: str | Path | None = None) -> dict:
-    """Read and validate the host's policy before launching the proxy."""
     raw_path = policy_path or os.environ.get("HOLDFIRE_POLICY")
     if not raw_path:
         return {}
@@ -103,8 +100,14 @@ def _recipient_count(data: dict) -> int:
 
     total = 0
     recipients = data.get("recipients")
-    if isinstance(recipients, (int, float)) and not isinstance(recipients, bool):
-        total += int(recipients)
+    if isinstance(recipients, bool):
+        raise ValueError("recipients must be a count or a list")
+    if isinstance(recipients, (int, float)):
+        total += math.ceil(recipients)
+    elif isinstance(recipients, str):
+        # A numeric string ("500") counts as the number it names. A string
+        # that does not parse raises, and the caller fails safe.
+        total += math.ceil(float(recipients))
     else:
         total += count(recipients)
     for key in ("to", "cc", "bcc"):
@@ -144,7 +147,7 @@ def classify_risk(
     if "/email/send" in path:
         try:
             data = json.loads(body_text or "{}")
-            if not isinstance(data, dict) or _recipient_count(data) > 10:
+            if not isinstance(data, dict) or _recipient_count(data) > BULK_RECIPIENT_THRESHOLD:
                 return "DESTRUCTIVE"
         except (ValueError, TypeError):
             return "DESTRUCTIVE"
