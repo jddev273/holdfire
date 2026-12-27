@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# stage — one-command bootstrap.
+# Holdfire dependency setup.
 #
 # PLATFORM SUPPORT (exactly as tested, no more):
 #   Windows 10/11 via WSL2 (Ubuntu) — SUPPORTED, primary, fully tested.
@@ -15,7 +15,6 @@
 #   uv + mitmproxy (the Outbox proxy), Node + srt (the confinement wall),
 #   socat, bubblewrap, and ripgrep on Linux when missing.
 # The mock-agent race is run by demo.sh.
-# NOTE: "stage" is a placeholder name, pending a real name/trademark check.
 set -euo pipefail
 cd "$(dirname "$0")"
 START=$SECONDS
@@ -130,7 +129,7 @@ fi
 
 if [ "$#" -eq 0 ]; then
   step "initialize mock repository"
-  python3 stage.py init
+  ./holdfire init
 fi
 
 echo

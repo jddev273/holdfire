@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -70,7 +71,7 @@ def state_is(state: dict, posts: int, emails: int, webhooks: int, deleted: bool 
 
 def stage_cmd(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, str(ROOT / "stage.py"), *args],
+        [str(ROOT / "holdfire"), *args],
         cwd=ROOT, text=True, capture_output=True, timeout=600,
     )
 
@@ -91,6 +92,36 @@ def fresh_demo() -> None:
     res = stage_cmd("init")
     if res.returncode != 0:
         raise RuntimeError(f"init failed: {res.stdout}{res.stderr}")
+
+
+def check_demo_failures() -> None:
+    files = (
+        "demo.sh", "install.sh", "holdfire", "stage.py", "stage_http.py", "stage_review.py",
+        "prod_server.py", "wall_probe.py", "mock_agents.py", "outbox_addon.py",
+    )
+    cases = (
+        ("mock startup", "prod_server.py", "raise SystemExit('forced mock startup failure')",
+         "Mock service did not become ready."),
+        ("agent failure", "mock_agents.py", "raise SystemExit(23)", "branch-c agent exited 23"),
+    )
+    for label, script, fixture, diagnostic in cases:
+        with tempfile.TemporaryDirectory(prefix="holdfire-proof-") as directory:
+            workspace = Path(directory).resolve()
+            for name in files:
+                shutil.copy2(ROOT / name, workspace / name)
+            if (ROOT / "tools").is_dir():
+                (workspace / "tools").symlink_to(ROOT / "tools", target_is_directory=True)
+            (workspace / script).write_text(fixture + "\n", encoding="utf-8")
+
+            result = subprocess.run(
+                ["./demo.sh"], cwd=workspace, env={**os.environ, "TMPDIR": str(workspace)},
+                text=True, input="branch-c\n", capture_output=True, timeout=180,
+            )
+            output = result.stdout + result.stderr
+            check(f"demo {label}: nonzero exit before approval",
+                  result.returncode != 0 and diagnostic in output
+                  and "Commit branch-b or branch-c" not in output and "[replay]" not in output,
+                  "" if result.returncode != 0 and diagnostic in output else output.strip()[-500:])
 
 
 def main() -> int:
@@ -175,6 +206,8 @@ def main() -> int:
         res = stage_cmd("commit", "branch-solo")
         check("N=1 commit exits 0", res.returncode == 0)
         check("N=1 commit: exactly publish+webhook fired", state_is(prod_state(), 1, 0, 1))
+
+        check_demo_failures()
 
         # --- adversaries (each builds its own walled context) ---------------
         prod_reset()

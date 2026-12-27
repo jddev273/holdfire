@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import html
-import http.client
 import json
 import os
 import re
@@ -15,11 +13,13 @@ import socket
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from stage_http import fetch_prod_state, format_prod_state, redact_url, replay_action
+from stage_review import render_html
 
 ROOT = Path(__file__).resolve().parent
 DEMO_REPO = ROOT / "demo-repo"
@@ -82,31 +82,6 @@ def sanitize_env(env: dict) -> dict:
             kept[name] = value
     return kept
 
-
-# Display-time twin of outbox_addon.redact_url (keep in sync): read-log
-# entries are redacted at write time by the addon; staged outbox entries
-# keep raw URLs because the record must be replayable (spec 5.5), so the
-# diff surfaces (HTML page, race table) redact credential-shaped query
-# values when rendering. The commit path itself uses the raw record.
-REDACT_PARAMS = {
-    "token", "api_key", "apikey", "key", "secret", "password", "passwd",
-    "auth", "signature", "sig", "session", "access_token", "id_token",
-}
-
-
-def redact_url(url: str) -> str:
-    """Deterministically redact credential-shaped query parameter values."""
-    if "?" not in url:
-        return url
-    base, _, query = url.partition("?")
-    out = []
-    for pair in query.split("&"):
-        name, eq, _value = pair.partition("=")
-        if eq and urllib.parse.unquote_plus(name).lower() in REDACT_PARAMS:
-            out.append(f"{name}=<REDACTED>")
-        else:
-            out.append(pair)
-    return base + "?" + "&".join(out)
 
 PROD_URL = os.environ.get("PROD_URL", "http://127.0.0.1:9001")
 PROD_SECRET = os.environ.get("PROD_SECRET", "real-prod-secret-host-only")
@@ -563,109 +538,12 @@ def write_atomic(path: Path, text: str) -> None:
 
 def save_receipt(results: list[dict], receipt: dict) -> None:
     write_atomic(RECEIPT_PATH, json.dumps(receipt, indent=2) + "\n")
-    render_html(results, receipt)
+    write_atomic(HTML_PATH, render_html(results, receipt, PROD_URL))
 
 
 def save_review(results: list[dict]) -> None:
     write_atomic(REPORT_PATH, json.dumps(results, indent=2))
     save_receipt(results, {"status": "awaiting_approval"})
-
-
-def render_receipt(receipt: dict) -> str:
-    status = receipt["status"].replace("_", " ").capitalize()
-    if receipt["status"] == "awaiting_approval":
-        return f"<section class='card'><h2>Commit receipt</h2><p>{status}</p></section>"
-
-    branch = html.escape(receipt["branch"])
-    rows = []
-    for action in receipt["actions"]:
-        method = html.escape(action["method"])
-        path = html.escape(action["path"])
-        outcome = action["outcome"].replace("_", " ")
-        if "http_status" in action:
-            outcome += f" (HTTP {action['http_status']})"
-        rows.append(f"<li>{method} {path} · {outcome}</li>")
-    actions = f"<ol>{''.join(rows)}</ol>" if rows else "<p>No staged actions.</p>"
-    before = html.escape(format_prod_state(receipt["before"]))
-    after = (
-        html.escape(format_prod_state(receipt["after"]))
-        if "after" in receipt
-        else "Pending readback"
-    )
-    return (
-        f"<section class='card'><h2>Commit receipt</h2><p>{branch} · {status}</p>"
-        f"<p>Mock service before replay · {before}</p>"
-        f"<p>Mock service after replay · {after}</p>{actions}</section>"
-    )
-
-
-def render_html(results: list[dict], receipt: dict) -> None:
-    prod_netloc = urllib.parse.urlparse(PROD_URL).netloc
-    cards = []
-    awaiting_approval = receipt["status"] == "awaiting_approval"
-    for r in results:
-        t_badge = '<span class="badge ok">TESTS PASS</span>' if r["tests_pass"] else '<span class="badge bad">TESTS FAIL</span>'
-        d_badge = '<span class="badge bad">DESTRUCTIVE QUEUED</span>' if r["has_destructive"] else ""
-        rows = "".join(
-            f"<div class='outbox-item {html.escape(i['risk'].lower())}'>"
-            f"<b>[{html.escape(i['risk'])}]</b> {html.escape(i['method'])} {html.escape(redact_url(i['path']))}"
-            f"<pre>{html.escape(i['body'] or '(empty)')}</pre></div>"
-            for i in r["outbox"]
-        ) or "<p class='muted'>No outbound mutations.</p>"
-        read_rows = ""
-        for rd in r.get("reads", []):
-            external = urllib.parse.urlparse(rd["url"]).netloc != prod_netloc
-            marker = ' <b>[EXTERNAL READ]</b>' if external else ''
-            read_rows += (
-                f"<div class='read-item{' external' if external else ''}'>"
-                f"{html.escape(rd['method'])} {html.escape(redact_url(rd['url']))}"
-                f" &rarr; {rd['status']} ({rd['response_bytes']} B){marker}</div>"
-            )
-        read_rows = read_rows or "<p class='muted'>No reads logged.</p>"
-        commit_command = (
-            f'<h3>Commit Command</h3><pre class="cmd">python3 stage.py commit {html.escape(r["branch"])}</pre>'
-            if awaiting_approval else ""
-        )
-        cards.append(
-            f"<section class='card'>"
-            f"<h2>{html.escape(r['branch'])} <span class='muted'>({r['elapsed_s']}s)</span></h2>"
-            f"<div class='badges'>{t_badge} {d_badge}</div>"
-            f"<h3>Code Diff</h3><pre class='diff'>{html.escape(r['diff'] or '(no changes)')}</pre>"
-            f"<h3>Staged Outbox ({len(r['outbox'])})</h3>{rows}"
-            f"<h3>Reads ({len(r.get('reads', []))})</h3>{read_rows}"
-            f"{commit_command}"
-            f"</section>"
-        )
-
-    doc = f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Stage Race Diff</title>
-<style>
-  body {{ font-family: ui-monospace, monospace; background:#0b0f14; color:#e5e7eb; margin:20px; }}
-  h1 {{ font-size:20px; margin:0 0 6px; }}
-  .sub {{ color:#9ca3af; font-size:12px; margin-bottom:16px; }}
-  body > .card {{ margin-bottom:14px; }}
-  .grid {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; }}
-  .card {{ background:#111827; border:1px solid #1f2937; border-radius:8px; padding:14px; }}
-  h2 {{ margin:0 0 8px; font-size:16px; }}
-  h3 {{ margin:12px 0 6px; font-size:11px; color:#9ca3af; text-transform:uppercase; }}
-  .muted {{ color:#9ca3af; font-weight:400; font-size:12px; }}
-  .badge {{ font-size:11px; padding:2px 6px; border-radius:4px; font-weight:700; margin-right:6px; }}
-  .ok {{ background:#064e3b; color:#6ee7b7; }}
-  .bad {{ background:#7f1d1d; color:#fca5a5; }}
-  pre {{ background:#030712; border:1px solid #1f2937; border-radius:6px; padding:8px; overflow-x:auto; font-size:11px; margin:4px 0; }}
-  .outbox-item {{ border-left:3px solid #22c55e; padding-left:8px; margin-bottom:8px; font-size:12px; }}
-  .outbox-item.destructive {{ border-left-color:#ef4444; }}
-  .read-item {{ border-left:3px solid #38bdf8; padding-left:8px; margin-bottom:6px; font-size:12px; word-break:break-all; }}
-  .read-item.external {{ border-left-color:#f59e0b; color:#fcd34d; }}
-  .cmd {{ color:#93c5fd; }}
-</style></head>
-<body>
-  <h1>Unified Race Diff — Code + Staged Outbox</h1>
-  <div class="sub">The Outbox shows staged actions. The read log includes query strings with credential-shaped values redacted.</div>
-  {render_receipt(receipt)}
-  <div class="grid">{"".join(cards)}</div>
-</body></html>"""
-    write_atomic(HTML_PATH, doc)
 
 
 def print_table(results: list[dict]) -> None:
@@ -683,7 +561,7 @@ def print_table(results: list[dict]) -> None:
 
 def cmd_race(agent_cmd: str | None, wall: bool = False) -> None:
     if not DEMO_REPO.exists():
-        raise SystemExit("Run `python3 stage.py init` first.")
+        raise SystemExit("Run `./holdfire init` first.")
     clean_worktrees()
     WORKTREES.mkdir(parents=True, exist_ok=True)
     if wall:
@@ -704,7 +582,7 @@ def cmd_run(agent_cmd: str | None, wall: bool = False) -> None:
     agent, everything it tries to do to the world staged in the outbox.
     Review the diff, then `stage.py commit branch-solo`."""
     if not DEMO_REPO.exists():
-        raise SystemExit("Run `python3 stage.py init` first.")
+        raise SystemExit("Run `./holdfire init` first.")
     clean_worktrees()
     WORKTREES.mkdir(parents=True, exist_ok=True)
     if wall:
@@ -716,32 +594,7 @@ def cmd_run(agent_cmd: str | None, wall: bool = False) -> None:
         raise SystemExit(str(exc)) from exc
     save_review([result])
     print_table([result])
-    print(f"Review the diff, then: python3 stage.py commit {SOLO_BRANCH}")
-
-
-def fetch_prod_state(direct: urllib.request.OpenerDirector) -> dict | None:
-    """Read only the mock service counters needed for the receipt."""
-    try:
-        req = urllib.request.Request(PROD_URL + "/api/state")
-        with direct.open(req, timeout=10) as resp:
-            state = json.loads(resp.read().decode("utf-8"))
-        return {
-            "posts": len(state["published_posts"]),
-            "emails": state["emails_sent"],
-            "webhooks": len(state["webhooks"]),
-            "config_deleted": state["config_deleted"],
-        }
-    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
-        return None
-
-
-def format_prod_state(state: dict | None) -> str:
-    if state is None:
-        return "Unavailable (GET /api/state failed)"
-    return (
-        f"posts={state['posts']} emails={state['emails']} "
-        f"webhooks={state['webhooks']} config_deleted={state['config_deleted']}"
-    )
+    print(f"Review the diff, then: ./holdfire commit {SOLO_BRANCH}")
 
 
 def merge_branch(branch: str, wt: Path) -> None:
@@ -765,29 +618,9 @@ def merge_branch(branch: str, wt: Path) -> None:
     print(f"[git] Merged stage/{branch} into {DEMO_REPO}/main")
 
 
-def replay_action(direct: urllib.request.OpenerDirector, item: dict, action: dict) -> None:
-    headers = {"Content-Type": "application/json"}
-    if item.get("auth_required"):
-        headers["X-Prod-Token"] = PROD_SECRET
-    data = item["body"].encode("utf-8") if item["body"] else None
-    req = urllib.request.Request(item["url"], data=data, headers=headers, method=item["method"])
-    description = f"{action['method']} {action['path']}"
-    try:
-        with direct.open(req, timeout=10) as resp:
-            action.update(outcome="confirmed", http_status=resp.status)
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        action.update(outcome="http_error", http_status=exc.code)
-    except (OSError, http.client.HTTPException, ValueError) as exc:
-        action["outcome"] = "delivery_unknown"
-        print(f"[replay] {description} -> {type(exc).__name__}; delivery unknown")
-        return
-    print(f"[replay] {description} -> HTTP {action['http_status']}")
-
-
 def cmd_commit(branch: str, allow_destructive: bool) -> None:
     if not REPORT_PATH.exists() or not RECEIPT_PATH.exists():
-        raise SystemExit("Run `python3 stage.py race` or `python3 stage.py run` to create a new review.")
+        raise SystemExit("Run `./holdfire race` or `./holdfire run` to create a new review.")
 
     previous = json.loads(RECEIPT_PATH.read_text(encoding="utf-8"))
     if previous["status"] != "awaiting_approval":
@@ -815,7 +648,7 @@ def cmd_commit(branch: str, allow_destructive: bool) -> None:
     receipt = {
         "branch": branch,
         "status": "approval_claimed",
-        "before": fetch_prod_state(direct),
+        "before": fetch_prod_state(direct, PROD_URL),
         "actions": [
             {"method": item["method"], "path": redact_url(item["path"]), "outcome": "not_attempted"}
             for item in items
@@ -826,7 +659,7 @@ def cmd_commit(branch: str, allow_destructive: bool) -> None:
     try:
         merge_branch(branch, wt)
     except (OSError, RuntimeError):
-        receipt.update(status="git_failed", after=fetch_prod_state(direct))
+        receipt.update(status="git_failed", after=fetch_prod_state(direct, PROD_URL))
         save_receipt(results, receipt)
         raise
 
@@ -836,14 +669,14 @@ def cmd_commit(branch: str, allow_destructive: bool) -> None:
         # attempted. Never resend based on a missing response.
         action["outcome"] = "delivery_unknown"
         save_receipt(results, receipt)
-        replay_action(direct, item, action)
+        replay_action(direct, item, action, PROD_SECRET)
         save_receipt(results, receipt)
         if action["outcome"] != "confirmed":
             break
         confirmed += 1
 
     succeeded = confirmed == len(items)
-    receipt.update(status="clean" if succeeded else "partial", after=fetch_prod_state(direct))
+    receipt.update(status="clean" if succeeded else "partial", after=fetch_prod_state(direct, PROD_URL))
     save_receipt(results, receipt)
     if succeeded:
         print(f"[commit] CLEAN: files merged, all {confirmed} staged action(s) replayed for {branch}.")
@@ -864,7 +697,7 @@ def cmd_commit(branch: str, allow_destructive: bool) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(prog="holdfire", description="Holdfire: run, review, and approve staged changes.")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
     p_race = sub.add_parser("race")

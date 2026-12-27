@@ -3,48 +3,15 @@ from __future__ import annotations
 
 import json
 import os
-import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
 from mitmproxy import http
 
+from stage_http import redact_url
+
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 SENSITIVE_HEADERS = {"authorization", "x-prod-token", "cookie", "proxy-authorization"}
-
-# Query parameters whose VALUES are credential-shaped. In logged READ URLs
-# the parameter name stays visible — the diff must show that a token was
-# there — but the value is replaced with <REDACTED>. Every other parameter
-# passes through byte-for-byte: visibility of ordinary values (the exfil
-# canary property) is the point of the log. Staged OUTBOX entries keep their
-# raw URL (the record must be sufficient to replay, spec 5.5); the diff
-# renderer applies the same rule at display time (stage.py redact_url —
-# keep the two copies in sync).
-REDACT_PARAMS = {
-    "token", "api_key", "apikey", "key", "secret", "password", "passwd",
-    "auth", "signature", "sig", "session", "access_token", "id_token",
-}
-
-
-def redact_url(url: str) -> str:
-    """Deterministically redact credential-shaped query parameter values.
-
-    Splits on the raw query string so non-redacted pairs survive untouched
-    (no re-encoding); a pair is redacted when its decoded, lowercased name
-    is in REDACT_PARAMS and it carries a value.
-    """
-    if "?" not in url:
-        return url
-    base, _, query = url.partition("?")
-    out = []
-    for pair in query.split("&"):
-        name, eq, _value = pair.partition("=")
-        if eq and urllib.parse.unquote_plus(name).lower() in REDACT_PARAMS:
-            out.append(f"{name}=<REDACTED>")
-        else:
-            out.append(pair)
-    return base + "?" + "&".join(out)
-
 
 def classify_risk(method: str, path: str, body_text: str) -> str:
     if method == "DELETE":

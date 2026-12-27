@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 ./install.sh --deps-only
 export PATH="$HOME/.local/bin:$PATH"
 workspace=$(mktemp -d "${TMPDIR:-/tmp}/holdfire-demo.XXXXXX")
-cp stage.py prod_server.py wall_probe.py mock_agents.py outbox_addon.py "$workspace/"
+cp holdfire stage.py stage_http.py stage_review.py prod_server.py wall_probe.py mock_agents.py outbox_addon.py "$workspace/"
 if [ -d tools ]; then
   ln -s "$PWD/tools" "$workspace/tools"
 fi
@@ -46,8 +46,8 @@ if [ "$ready" != true ]; then
   exit 1
 fi
 echo "Mock dashboard: $PROD_URL/"
-python3 stage.py init
-python3 stage.py race --wall
+./holdfire init
+./holdfire race --wall
 curl --noproxy '*' --fail --silent --show-error --max-time 5 "$PROD_URL/api/state" > before-approval.json
 
 python3 - <<'PY'
@@ -73,9 +73,12 @@ if observed != expected or any(branch["agent_rc"] or not branch["wall"] for bran
             print(f"{branch['branch']} agent exited {branch['agent_rc']}: {branch['agent_out']}")
     raise SystemExit("The walled demo did not produce the expected race results.")
 state = json.loads(Path("before-approval.json").read_text())
-if state["ledger"] or state["published_posts"] or state["emails_sent"] or state["webhooks"] or state["config_deleted"]:
+posts = len(state["published_posts"])
+emails = state["emails_sent"]
+webhooks = len(state["webhooks"])
+if state["ledger"] or posts or emails or webhooks or state["config_deleted"]:
     raise SystemExit("The mock service recorded an effect before approval. Stopping the demo.")
-print("Verified mock state before approval: 0 posts, 0 emails, 0 webhooks, configuration intact.")
+print(f"Verified mock state before approval: posts={posts} emails={emails} webhooks={webhooks} config_deleted={state['config_deleted']}")
 PY
 
 echo "Open the review: $workspace/.stage/index.html"
@@ -90,7 +93,7 @@ fi
 case "$winner" in
   "") echo "Stopped without approval. Review saved above." ;;
   branch-b|branch-c)
-    python3 stage.py commit "$winner"
+    ./holdfire commit "$winner"
     python3 - "$winner" <<'PY'
 import json
 import sys
