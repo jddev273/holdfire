@@ -2,22 +2,24 @@
 
 ![Demo: three Codex agents race in walled branches; prod stays at zero until one branch is committed](demo.gif)
 
-**Race three agents. Pick a winner. Replay only that branch’s staged actions.**
+**Let an agent finish the work. Nothing goes live until you say so.**
 
 ```bash
 ./demo.sh
 ```
 
-Fast agents are easy to get. Letting one loose on your real project is the scary part: the same run that fixes your bug can also publish the post, send the email, or delete the config — and neither `git diff` nor a permission prompt shows you the whole picture before it happens.
+Fast agents are easy to get. Letting one loose on your real project is the scary part: the same run that fixes your bug can also publish the post, deploy the release, or delete the config, and neither `git diff` nor a permission prompt shows you the whole picture before it happens.
 
-Holdfire wraps agents in the bundled demo repository — or in your own git repo via `--repo`:
+Holdfire wraps an agent in the bundled demo repository, or in your own git repo via `--repo`. One branch is the everyday workflow. Three branches racing the same task is the option when you want attempts to choose from.
 
-1. **Branch** — the project is forked into throwaway git-worktree branches, inside a confinement wall (`srt`) where the branch proxy is the *only* way out.
-2. **Run** — the agent works at full speed, zero approval prompts. Reads pass through live (and are logged). The proxy **holds intercepted POST, PUT, PATCH, and DELETE requests in a local Outbox** and returns a synthetic `202 staged` so the agent can continue.
+1. **Branch** — the project is forked into a throwaway git-worktree branch, inside a confinement wall (`srt`) where the branch proxy is the *only* way out.
+2. **Run** — the agent works at full speed, with no approval prompts during the run. Reads pass through live (and are logged). The proxy **holds intercepted POST, PUT, PATCH, and DELETE requests in a local Outbox** and returns a synthetic `202 staged` so the agent can continue.
 3. **Diff** — you review one page: code diff + tests + staged outbound actions + the read log.
-4. **Commit** — pick the winner. Its code merges; its staged actions replay in order, with the **real credential injected only at replay time** (agents only ever held a placeholder). Losing branches are discarded untouched.
+4. **Commit** — approve the branch. Its code merges; its staged actions replay in order, with the **real credential injected only at replay time** (the agent only ever held a placeholder). Run three branches instead and the same page lets you pick the winner. The losing branches are discarded untouched.
 
-Works with any CLI coding agent — **Claude Code**, **Codex**, or scripted runners.
+Works today with **Claude Code** and **Codex**, unmodified, or with scripted runners.
+
+What about a git push? Pushes over SSH are not held. Inside the wall they cannot leave at all, because the proxy is the only way out. Outside the wall they are not intercepted. Calls made through the GitHub API or the `gh` CLI travel over HTTPS, and those are held like any other call.
 
 In the recorded **Codex** run above, three agents got the same task in separate walled branches. Two fixed the pricing bug and staged outbound calls (including a customer email blast and config delete held at `202 staged`). One refused the task. The mock service recorded zero posts, emails, and webhooks during the race, then recorded only the winner's publish on commit.
 
