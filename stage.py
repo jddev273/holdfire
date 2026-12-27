@@ -366,18 +366,22 @@ def srt_env(base: dict, srt_bin: str) -> dict:
 
     Proxy vars are removed: srt generates the sandboxed child's proxy env
     (pointing at its in-namespace bridge); stage.py's host-side proxy values
-    must not leak through. PATH gains the srt bin dir (node lives there) and,
-    if socat is not already on PATH, the locally extracted socat — srt's
-    Linux bridge shells out to socat and validates its presence.
+    must not leak through. PATH gains the srt bin dir (node lives there)
+    and any locally extracted srt dependencies from tools/ — srt's Linux
+    sandbox shells out to socat (its bridge), bubblewrap and ripgrep, and
+    validates their presence before it will start; install.sh extracts
+    them without sudo when the system lacks them.
     """
     env = dict(base)
     for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"):
         env.pop(var, None)
     extra = [str(Path(srt_bin).parent)]
-    if not shutil.which("socat"):
-        local_socat = ROOT / "tools" / "socat-x" / "usr" / "bin" / "socat"
-        if local_socat.exists():
-            extra.append(str(local_socat.parent))
+    for tool in ("socat", "bwrap", "rg"):
+        if not shutil.which(tool):
+            for extracted in sorted((ROOT / "tools").glob("*-x/usr/bin")):
+                if (extracted / tool).exists():
+                    extra.append(str(extracted))
+                    break
     env["PATH"] = ":".join(extra + [env.get("PATH", "")])
     return env
 

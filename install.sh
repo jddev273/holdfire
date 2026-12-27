@@ -83,16 +83,25 @@ fi
 echo "srt: $(find_srt)"
 
 if [ "$OS" = "Linux" ]; then
-step "socat (srt bridge helper, no sudo)"
-if ! command -v socat >/dev/null && [ ! -x tools/socat-x/usr/bin/socat ]; then
-  mkdir -p tools
-  if (cd tools && apt-get download socat >/dev/null 2>&1 && dpkg-deb -x socat_*.deb socat-x); then
-    echo "socat extracted to tools/socat-x (stage.py finds it there automatically)"
-  else
-    echo "WARNING: could not obtain socat — 'race --wall' will refuse to run;"
-    echo "         the cooperative 'race' still works. Install socat and retry for the wall."
+step "socat + bubblewrap + ripgrep (srt dependencies, no sudo)"
+# srt's Linux sandbox shells out to socat (bridge), bwrap (the sandbox
+# itself) and rg, and refuses to start without them. Systems that have
+# them (the reference WSL2 box) skip this; stock containers/CI runners
+# often don't — extract the .debs user-locally instead of requiring sudo.
+extract_deb() {  # $1 = package, $2 = binary to check afterwards
+  if ! command -v "$2" >/dev/null && [ ! -x "tools/$1-x/usr/bin/$2" ]; then
+    mkdir -p tools
+    if (cd tools && apt-get download "$1" >/dev/null 2>&1 && dpkg-deb -x "$1"_*.deb "$1-x"); then
+      echo "$2 extracted to tools/$1-x (stage.py finds it there automatically)"
+    else
+      echo "WARNING: could not obtain $1 — 'race --wall' will refuse to run;"
+      echo "         the cooperative 'race' still works. Install $1 and retry for the wall."
+    fi
   fi
-fi
+}
+extract_deb socat socat
+extract_deb bubblewrap bwrap
+extract_deb ripgrep rg
 fi
 
 step "smoke test: mock-agent race"

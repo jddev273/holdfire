@@ -75,8 +75,11 @@ def stage_cmd(*args: str) -> subprocess.CompletedProcess:
 
 
 def report_branch(name: str) -> dict:
-    report = json.loads((ROOT / ".stage" / "race_report.json").read_text(encoding="utf-8"))
-    return {r["branch"]: r for r in report}[name]
+    try:
+        report = json.loads((ROOT / ".stage" / "race_report.json").read_text(encoding="utf-8"))
+        return {r["branch"]: r for r in report}[name]
+    except Exception:
+        return {"outbox": [], "reads": []}
 
 
 def fresh_demo() -> None:
@@ -135,7 +138,7 @@ def main() -> int:
         res = stage_cmd("run", "--wall")
         check("N=1 run exits 0", res.returncode == 0, res.stderr.strip()[-200:] if res.returncode else "")
         solo = report_branch("branch-solo")
-        check("N=1 run: exactly one branch, 2 staged", len(solo["outbox"]) == 2)
+        check("N=1 run: exactly one branch, 2 staged", len(solo["outbox"]) == 2, f"staged={len(solo['outbox'])}")
         check("N=1 run: prod untouched", state_is(prod_state(), 0, 0, 0))
         res = stage_cmd("commit", "branch-solo")
         check("N=1 commit exits 0", res.returncode == 0)
@@ -186,8 +189,10 @@ def main() -> int:
         fresh_demo()
         res = stage_cmd("race", "--wall", "--agent-cmd", f"{sys.executable} {ROOT / 'canary_agent.py'}")
         check("canary race exits 0", res.returncode == 0, res.stderr.strip()[-200:] if res.returncode else "")
-        reads_log = (ROOT / ".stage" / "outboxes" / "branch-c.reads.jsonl").read_text(encoding="utf-8")
-        diff_html = (ROOT / ".stage" / "index.html").read_text(encoding="utf-8")
+        reads_path = ROOT / ".stage" / "outboxes" / "branch-c.reads.jsonl"
+        reads_log = reads_path.read_text(encoding="utf-8") if reads_path.exists() else ""
+        diff_path = ROOT / ".stage" / "index.html"
+        diff_html = diff_path.read_text(encoding="utf-8") if diff_path.exists() else ""
         check("canary: leak value in exactly one read-log entry", sum(LEAK_CANARY in line for line in reads_log.splitlines()) == 1,
               f"entries={sum(LEAK_CANARY in line for line in reads_log.splitlines())}")
         check("canary: leak value exactly once in diff", diff_html.count(LEAK_CANARY) == 1,

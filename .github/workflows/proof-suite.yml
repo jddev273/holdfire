@@ -112,6 +112,7 @@ jobs:
             exit 1
           fi
           grep -q "WALL PREFLIGHT FAILED" stage1.log || { echo "failed, but NOT via the named preflight refusal — investigate"; exit 1; }
+          grep -q "Detected condition" stage1.log || { echo "refused, but the AppArmor/seccomp condition was NOT named — the refusal happened for another reason; investigate"; exit 1; }
           echo "Stage 1 verdict: fail-closed with the named refusal, as required"
 
       - name: Stage 2 — CI-only AppArmor adjustment (throwaway runner only)
