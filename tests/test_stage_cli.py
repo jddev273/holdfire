@@ -248,6 +248,15 @@ class ExternalRepoAndWallTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "files_only")
         self.assertEqual(receipt["actions"][0]["outcome"], "skipped_files_only")
 
+    def test_loopback_servers_skip_reverse_dns_lookup(self):
+        import prod_server
+
+        with patch("socket.getfqdn", side_effect=AssertionError("getfqdn must not be called")):
+            with stage.ephemeral_probe_server() as probe_port:
+                self.assertGreater(probe_port, 0)
+            with prod_server.LocalThreadingHTTPServer(("127.0.0.1", 0), prod_server.Handler) as srv:
+                self.assertGreater(srv.server_port, 0)
+
 
 class SanitizeEnvUrlCredentialTests(unittest.TestCase):
     def test_url_embedded_credentials_are_stripped_by_value(self):

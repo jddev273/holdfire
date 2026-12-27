@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import time
@@ -390,7 +391,14 @@ def ephemeral_probe_server():
         def log_message(self, format: str, *args) -> None:  # noqa: A002
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    class _LocalServer(ThreadingHTTPServer):
+        def server_bind(self) -> None:
+            socketserver.TCPServer.server_bind(self)
+            host, bound_port = self.server_address[:2]
+            self.server_name = str(host)
+            self.server_port = int(bound_port)
+
+    server = _LocalServer(("127.0.0.1", 0), _Handler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

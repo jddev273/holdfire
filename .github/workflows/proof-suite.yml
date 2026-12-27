@@ -16,8 +16,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.10"
       - run: python3 -m unittest discover -s tests
@@ -31,16 +31,16 @@ jobs:
       matrix:
         os: [macos-15, macos-15-intel]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Start mock prod for proof runs
         run: |
           nohup python3 prod_server.py > prod.log 2>&1 &
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if curl -s http://127.0.0.1:9001/api/state > /dev/null; then exit 0; fi
             sleep 1
           done
@@ -60,16 +60,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Start mock prod for proof runs
         run: |
           nohup python3 prod_server.py > prod.log 2>&1 &
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if curl -s http://127.0.0.1:9001/api/state > /dev/null; then exit 0; fi
             sleep 1
           done
@@ -129,16 +129,16 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Start mock prod for proof runs
         run: |
           nohup python3 prod_server.py > prod.log 2>&1 &
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if curl -s http://127.0.0.1:9001/api/state > /dev/null; then exit 0; fi
             sleep 1
           done
@@ -155,7 +155,7 @@ jobs:
 
       - name: Stage 1 — stock AppArmor profile must fail CLOSED, by name
         run: |
-          ls -la /etc/apparmor.d/ | grep -i bwrap || echo "no bwrap profile file listed"
+          find /etc/apparmor.d -maxdepth 1 -iname "*bwrap*" -ls 2>/dev/null || true
           set +e
           python3 stage.py race --wall > stage1.log 2>&1
           rc=$?
@@ -172,7 +172,7 @@ jobs:
       - name: Stage 2 — CI-only AppArmor adjustment (throwaway runner only)
         run: |
           # This changes the profile on an ephemeral CI runner so the full
-          # suite can run. It is NOT guidance for user machines: stage's
+          # suite can run. It is NOT guidance for user machines: Holdfire's
           # docs name the condition and the vendor-documented option and
           # leave the choice to the user.
           cat > /tmp/bwrap-unconfined <<'EOF'

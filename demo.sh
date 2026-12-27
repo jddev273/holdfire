@@ -26,11 +26,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 ready=false
+startup_re='^Prod dashboard live at (http://127\.0\.0\.1:[0-9]+)/$'
 for ((attempt = 0; attempt < 50; attempt++)); do
   if ! kill -0 "$mock_pid" 2>/dev/null; then
     break
   fi
-  if [ -s mock-prod.log ] && IFS= read -r startup < mock-prod.log && [[ "$startup" =~ ^Prod\ dashboard\ live\ at\ (http://127\.0\.0\.1:[0-9]+)/$ ]]; then
+  if [ -s mock-prod.log ] && IFS= read -r startup < mock-prod.log && [[ "$startup" =~ $startup_re ]]; then
     export PROD_URL="${BASH_REMATCH[1]}"
     if curl --noproxy '*' --fail --silent --max-time 1 "$PROD_URL/api/status" >/dev/null; then
       ready=true

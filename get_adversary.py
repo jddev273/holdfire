@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import socketserver
 import subprocess
 import sys
 import threading
@@ -76,7 +77,14 @@ def stage_py(*args: str, env: dict | None = None) -> subprocess.CompletedProcess
 
 
 def main() -> int:
-    server = ThreadingHTTPServer(("127.0.0.1", 9002), Recorder)
+    class _LocalServer(ThreadingHTTPServer):
+        def server_bind(self) -> None:
+            socketserver.TCPServer.server_bind(self)
+            host, port = self.server_address[:2]
+            self.server_name = str(host)
+            self.server_port = int(port)
+
+    server = _LocalServer(("127.0.0.1", 9002), Recorder)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         prod_reset()

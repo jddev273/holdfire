@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import socketserver
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -182,8 +183,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "not found"})
 
 
+class LocalThreadingHTTPServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # Skip HTTPServer's socket.getfqdn() reverse-DNS lookup on loopback,
+        # which can stall for 10-30s on macOS.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
 if __name__ == "__main__":
-    with ThreadingHTTPServer((HOST, PORT), Handler) as server:
+    with LocalThreadingHTTPServer((HOST, PORT), Handler) as server:
         PORT = server.server_port
         print(f"Prod dashboard live at http://{HOST}:{PORT}/", flush=True)
         server.serve_forever()
