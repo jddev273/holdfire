@@ -70,7 +70,47 @@ jobs:
       - name: Put user-local tools on PATH for later steps
         run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Full proof suite (stock profile)
+      - name: Provision srt system deps (CI only, throwaway runner)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap ripgrep socat
+
+      - name: Stage 1 — stock profile walled race
+        id: stage1
+        run: |
+          set +e
+          python3 stage.py race --wall > stage1.log 2>&1
+          rc=$?
+          set -e
+          cat stage1.log
+          if [ $rc -eq 0 ]; then
+            echo "verdict=ok" >> "$GITHUB_OUTPUT"
+            echo "Stage 1 verdict: stock profile OK — wall runs"
+          else
+            grep -q "WALL PREFLIGHT FAILED" stage1.log || { echo "failed, but NOT via the named preflight refusal — investigate"; exit 1; }
+            grep -q "Detected condition" stage1.log || { echo "refused, but the condition was NOT named — investigate"; exit 1; }
+            echo "verdict=refused" >> "$GITHUB_OUTPUT"
+            echo "Stage 1 verdict: stock profile refuses, by name"
+          fi
+
+      - name: Stage 1b — full proof suite (stock profile)
+        if: steps.stage1.outputs.verdict == 'ok'
+        run: python3 ci_proofs.py
+
+      - name: Stage 2 — CI-only AppArmor adjustment (throwaway runner only)
+        if: steps.stage1.outputs.verdict == 'refused'
+        run: |
+          cat > /tmp/bwrap-unconfined <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+          sudo cp /tmp/bwrap-unconfined /etc/apparmor.d/bwrap-unconfined
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap-unconfined
+
+      - name: Stage 2b — full proof suite (adjusted profile)
+        if: steps.stage1.outputs.verdict == 'refused'
         run: python3 ci_proofs.py
 
   linux-26:
@@ -98,6 +138,9 @@ jobs:
 
       - name: Put user-local tools on PATH for later steps
         run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Provision srt system deps (CI only, throwaway runner)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap ripgrep socat
 
       - name: Stage 1 — stock AppArmor profile must fail CLOSED, by name
         run: |

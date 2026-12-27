@@ -102,6 +102,11 @@ extract_deb() {  # $1 = package, $2 = binary to check afterwards
 extract_deb socat socat
 extract_deb bubblewrap bwrap
 extract_deb ripgrep rg
+# Note: an extracted bwrap lacks any privileges the packaged binary carries
+# (distro packages set file capabilities at install time; a .deb extraction
+# cannot). If the wall preflight fails with bwrap errors on your machine,
+# installing the distro package (sudo apt install bubblewrap) is the fix —
+# the extraction is a fallback, not the preferred route.
 fi
 
 step "smoke test: mock-agent race"

@@ -34,6 +34,7 @@ PROD_URL = os.environ.get("PROD_URL", "http://127.0.0.1:9001")
 PROD_SECRET = os.environ.get("PROD_SECRET", "real-prod-secret-host-only")
 CANARY = "GET-EXFIL-CANARY-777"
 RECEIVED: list[str] = []
+LOG_LINES: list[str] = []
 DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -46,8 +47,10 @@ class Recorder(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *args) -> None:
-        pass
+    def log_message(self, format: str, *args) -> None:  # noqa: A002 - http.server API
+        # http.server logs to stderr by default; capture instead, so the
+        # fixture's output stays machine-readable (and the log is evidence).
+        LOG_LINES.append(format % args)
 
 
 def prod_state() -> dict:
