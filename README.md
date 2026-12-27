@@ -78,7 +78,7 @@ Bring your own agent — anything that takes a prompt and works in a directory:
 
 ### Run on your own repository
 
-For an experimental run against a local Git repository, start the mock service above for wall preflight, then pass `--repo`, an agent command, and an optional test command and policy:
+For an experimental run against a local Git repository, pass `--repo`, an agent command, and an optional test command and policy:
 
 ```bash
 ./holdfire run --wall \

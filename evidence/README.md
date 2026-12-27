@@ -25,9 +25,8 @@
 
 ## Artifacts
 
-- `demo-claude.mp4` — combined race + commit recording (GIF version at repo root: `demo-claude.gif`)
-- `race.cast`, `race-clip.cast`, `race.gif`, `race.mp4` — 3-branch walled race
-- `commit.cast`, `commit-clip.cast`, `commit.gif`, `commit.mp4` — snapshot commit & replay
-- `diff-before-commit.png`, `dashboard-after-commit.png` — Playwright screenshots
-- `review-before-commit.html`, `review-after-commit.html` — unified HTML review & receipt
-- `race_report.json`, `commit_receipt.json`, `prod-before-commit.json`, `prod-after-commit.json` — raw artifacts
+In this folder: `race_report.json`, `commit_receipt.json`, `prod-before-commit.json`, `prod-after-commit.json` — the raw run record.
+
+Elsewhere in this repo: `demo-claude.mp4` and `demo-claude.gif` at the repo root — the combined race + commit recording.
+
+Not included in the repo (kept with the launch records): the asciinema casts (`race.cast`, `commit.cast` and their clips), the per-phase GIF/MP4 splits, the Playwright screenshots (`diff-before-commit.png`, `dashboard-after-commit.png`), and the review HTML snapshots (`review-before-commit.html`, `review-after-commit.html`).
