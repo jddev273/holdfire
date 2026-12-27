@@ -48,3 +48,4 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("TESTS SKIPPED", page)
         self.assertNotIn("Mock service before replay", page)
         self.assertIn("confirmed (HTTP 201)", page)
+        self.assertIn("repeat(auto-fit,minmax(360px,1fr))", page)

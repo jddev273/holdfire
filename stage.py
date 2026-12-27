@@ -16,7 +16,10 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import threading
 
 from stage_http import (
     NoReplayRedirects,
@@ -221,6 +224,7 @@ def cmd_init() -> None:
         encoding="utf-8",
     )
     (DEMO_REPO / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
+    (DEMO_REPO / ".gitignore").write_text("__pycache__/\n*.pyc\n.pytest_cache/\n", encoding="utf-8")
 
     for args in [
         git_cmd("init", "-b", "main"),
@@ -358,6 +362,43 @@ def interop_deny_paths(wt: Path) -> list[str]:
     return [p for p in ("/mnt/c", "/init", "/run/WSL") if Path(p).exists()]
 
 
+DEFAULT_EXTERNAL_ALLOWED_DOMAINS = [
+    "api.anthropic.com:443",
+    "api.openai.com:443",
+    "chatgpt.com:443",
+    "generativelanguage.googleapis.com:443",
+]
+
+
+@contextmanager
+def ephemeral_probe_server():
+    """Minimal loopback HTTP server used only during external-repo wall preflight."""
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/api/status":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"ok")
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield port
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
 def write_wall_settings(
     name: str,
     wt: Path,
@@ -365,6 +406,10 @@ def write_wall_settings(
     extra_deny: list[str] | None = None,
     target_repo: Path = DEMO_REPO,
     policy: dict | None = None,
+    *,
+    is_demo: bool = True,
+    extra_allowed_domains: list[str] | None = None,
+    settings_name: str | None = None,
 ) -> Path:
     """Per-branch srt settings: the branch's mitmproxy is the ONLY proxy.
 
@@ -379,10 +424,14 @@ def write_wall_settings(
     git_allow, git_deny = git_wall_bundle(name, wt, target_repo=target_repo)
     allowed_domains = (policy or {}).get("allowed_domains")
     if not allowed_domains:
-        allowed_domains = [f"{prod.hostname}:{prod.port}"]
+        allowed_domains = [f"{prod.hostname}:{prod.port}"] if is_demo else list(DEFAULT_EXTERNAL_ALLOWED_DOMAINS)
+    domains = list(allowed_domains)
+    for dom in extra_allowed_domains or ():
+        if dom not in domains:
+            domains.append(dom)
     settings = {
         "network": {
-            "allowedDomains": list(allowed_domains),
+            "allowedDomains": domains,
             "deniedDomains": [],
             "httpProxyPort": port,
             "socksProxyPort": port,
@@ -393,7 +442,7 @@ def write_wall_settings(
             "denyWrite": git_deny,
         },
     }
-    path = WALL_DIR / f"{name}.json"
+    path = WALL_DIR / f"{settings_name or name}.json"
     path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     return path
 
@@ -440,15 +489,38 @@ def prepare_wall(
     extra_deny: list[str] | None = None,
     target_repo: Path = DEMO_REPO,
     policy: dict | None = None,
+    *,
+    is_demo: bool = True,
 ) -> tuple[str, Path, dict]:
     """Configure srt and run the preflight probe once. Refuse-don't-degrade."""
     srt = find_srt()
     if not srt:
         raise RuntimeError("wall requested but srt not found — refusing to run unconfined")
-    settings = write_wall_settings(name, wt, port, extra_deny, target_repo=target_repo, policy=policy)
+    settings = write_wall_settings(
+        name, wt, port, extra_deny, target_repo=target_repo, policy=policy, is_demo=is_demo,
+    )
     env = srt_env(child_env, srt)
 
-    probe = run([srt, "-s", str(settings), "--", "python3", str(WALL_PROBE)], cwd=wt, env=env)
+    if is_demo:
+        probe = run([srt, "-s", str(settings), "--", "python3", str(WALL_PROBE)], cwd=wt, env=env)
+    else:
+        with ephemeral_probe_server() as probe_port:
+            preflight_settings = write_wall_settings(
+                name,
+                wt,
+                port,
+                extra_deny,
+                target_repo=target_repo,
+                policy=policy,
+                is_demo=False,
+                extra_allowed_domains=[f"127.0.0.1:{probe_port}"],
+                settings_name=f"{name}.preflight",
+            )
+            probe_env = {**env, "PROD_URL": f"http://127.0.0.1:{probe_port}"}
+            try:
+                probe = run([srt, "-s", str(preflight_settings), "--", "python3", str(WALL_PROBE)], cwd=wt, env=probe_env)
+            finally:
+                preflight_settings.unlink(missing_ok=True)
     if probe.returncode != 0:
         detail = f"{probe.stdout}{probe.stderr}".strip()
         msg = f"WALL PREFLIGHT FAILED for {name} — refusing to run unconfined.\n{detail}"
@@ -486,7 +558,7 @@ def wall_command(
     return wrap_wall_argv(srt, settings, inner), env
 
 
-def branch_child_env(port: int, policy: dict | None = None) -> dict:
+def branch_child_env(port: int, policy: dict | None = None, *, is_demo: bool = True) -> dict:
     """The environment an agent runs with inside a branch: the user's
     environment sanitized (sanitize_env), plus stage.py's interception
     configuration — the branch proxy, the mitm CA bundle pointers (env vars
@@ -510,9 +582,10 @@ def branch_child_env(port: int, policy: dict | None = None) -> dict:
         "https_proxy": proxy_url,
         "NO_PROXY": "",
         "no_proxy": "",
-        "PROD_URL": PROD_URL,
-        "PROD_TOKEN": "placeholder-do-not-trust",
     })
+    if is_demo:
+        child_env["PROD_URL"] = PROD_URL
+        child_env["PROD_TOKEN"] = "placeholder-do-not-trust"
     ca_cert = Path.home() / ".mitmproxy" / "mitmproxy-ca-cert.pem"
     if ca_cert.exists():
         child_env["SSL_CERT_FILE"] = str(ca_cert)
@@ -593,11 +666,11 @@ def run_branch(
     test_res: subprocess.CompletedProcess | None = None
     try:
         wait_port(port, mitm_proc)
-        child_env = branch_child_env(port, policy)
+        child_env = branch_child_env(port, policy, is_demo=is_demo)
 
         if wall:
             srt, settings, env = prepare_wall(
-                name, wt, port, child_env, target_repo=target_repo, policy=policy,
+                name, wt, port, child_env, target_repo=target_repo, policy=policy, is_demo=is_demo,
             )
             inner = agent_cmd if agent_cmd else shlex.join([sys.executable, str(MOCK_AGENT), name])
             agent_res = run(wrap_wall_argv(srt, settings, inner), cwd=wt, env=env)
@@ -786,7 +859,7 @@ def merge_snapshot(target_repo: Path, base_ref: str, base_commit: str, snapshot:
     print(f"[git] Applied reviewed snapshot {snapshot[:12]} to {target_repo}/{base_ref}")
 
 
-def cmd_commit(branch: str, allow_destructive: bool) -> None:
+def cmd_commit(branch: str, allow_destructive: bool, files_only: bool = False) -> None:
     if not REPORT_PATH.exists() or not RECEIPT_PATH.exists():
         raise SystemExit("Run `./holdfire race` or `./holdfire run` to create a new review.")
 
@@ -803,7 +876,7 @@ def cmd_commit(branch: str, allow_destructive: bool) -> None:
         raise SystemExit(f"Unknown branch: {branch}")
 
     chosen = report[branch]
-    if chosen["has_destructive"] and not allow_destructive:
+    if not files_only and chosen["has_destructive"] and not allow_destructive:
         raise SystemExit(
             f"Blocked: {branch} contains DESTRUCTIVE outbox calls. "
             "Pick a safe branch or pass --allow-destructive."
@@ -823,9 +896,10 @@ def cmd_commit(branch: str, allow_destructive: bool) -> None:
         verify_worktree_pointer(wt, branch, target_repo)
         check_merge_target(target_repo, base_ref, base_commit)
         checked_git(target_repo, "cat-file", "-e", f"{snapshot}^{{commit}}")
-        for item in items:
-            build_replay_headers(item, PROD_SECRET, policy=policy, demo_url=PROD_URL if is_demo else None)
-            replay_body(item)
+        if not files_only:
+            for item in items:
+                build_replay_headers(item, PROD_SECRET, policy=policy, demo_url=PROD_URL if is_demo else None)
+                replay_body(item)
     except (RuntimeError, ValueError) as exc:
         raise SystemExit(str(exc)) from None
     direct = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoReplayRedirects())
@@ -855,6 +929,19 @@ def cmd_commit(branch: str, allow_destructive: bool) -> None:
             receipt["after"] = fetch_prod_state(direct, PROD_URL)
         save_receipt(results, receipt)
         raise
+
+    if files_only:
+        for action in receipt["actions"]:
+            action["outcome"] = "skipped_files_only"
+        receipt["status"] = "files_only"
+        if is_demo:
+            receipt["after"] = fetch_prod_state(direct, PROD_URL)
+        save_receipt(results, receipt)
+        print(f"[commit] FILES ONLY: files merged, {len(items)} staged action(s) skipped for {branch}.")
+        if is_demo:
+            print(f"[commit] prod state now: {format_prod_state(receipt['after'])}")
+        print(f"[commit] Receipt: {HTML_PATH}")
+        return
 
     confirmed = 0
     for item, action in zip(items, receipt["actions"]):
@@ -913,6 +1000,7 @@ def main() -> None:
     p_commit = sub.add_parser("commit")
     p_commit.add_argument("branch")
     p_commit.add_argument("--allow-destructive", action="store_true")
+    p_commit.add_argument("--files-only", action="store_true", help="Apply the reviewed code snapshot without replaying any staged HTTP actions")
     sub.add_parser("clean")
     args = parser.parse_args()
 
@@ -932,7 +1020,7 @@ def main() -> None:
         elif args.cmd == "run":
             cmd_run(args.agent_cmd, args.wall, args.repo, args.base, args.test_cmd, args.policy)
         elif args.cmd == "commit":
-            cmd_commit(args.branch, args.allow_destructive)
+            cmd_commit(args.branch, args.allow_destructive, args.files_only)
         elif args.cmd == "clean":
             clean_worktrees()
             print("Cleaned .stage/ and stage/* worktrees.")

@@ -128,6 +128,15 @@ extract_deb ripgrep rg
 fi
 
 if [ "$#" -eq 0 ]; then
+  step "link holdfire CLI"
+  mkdir -p "$HOME/.local/bin"
+  if [ ! -e "$HOME/.local/bin/holdfire" ] || [ -L "$HOME/.local/bin/holdfire" ]; then
+    ln -sf "$PWD/holdfire" "$HOME/.local/bin/holdfire"
+    echo "Linked $HOME/.local/bin/holdfire -> $PWD/holdfire"
+  else
+    echo "Skipping link: $HOME/.local/bin/holdfire already exists and is not a symlink."
+  fi
+
   step "initialize mock repository"
   ./holdfire init
 fi

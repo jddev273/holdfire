@@ -89,7 +89,7 @@ For an experimental run against a local Git repository, start the mock service a
 ./holdfire commit branch-solo
 ```
 
-When `--wall` is enabled, `--test-cmd` runs **inside the same confinement wall** as the agent before the branch proxy exits.
+External `--repo --wall` runs do not require `prod_server.py` (preflight uses an ephemeral loopback probe and defaults `allowed_domains` to standard LLM API hosts when `--policy` is omitted). When `--wall` is enabled, `--test-cmd` runs **inside the same confinement wall** as the agent before the branch proxy exits. Pass `--files-only` to `holdfire commit` to apply the reviewed code snapshot without replaying staged actions.
 
 An optional policy JSON supports:
 

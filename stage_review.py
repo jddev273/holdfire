@@ -87,7 +87,7 @@ def render_html(results: list[dict], receipt: dict, prod_url: str, command: str 
   h1 {{ font-size:20px; margin:0 0 6px; }}
   .sub {{ color:#9ca3af; font-size:12px; margin-bottom:16px; }}
   body > .card {{ margin-bottom:14px; }}
-  .grid {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); gap:14px; }}
   .card {{ background:#111827; border:1px solid #1f2937; border-radius:8px; padding:14px; }}
   h2 {{ margin:0 0 8px; font-size:16px; }}
   h3 {{ margin:12px 0 6px; font-size:11px; color:#9ca3af; text-transform:uppercase; }}

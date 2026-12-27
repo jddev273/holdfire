@@ -161,3 +161,89 @@ class ExternalRepoAndWallTests(unittest.TestCase):
         self.assertIn("pytest -q", recorded_argvs[2][-1])
         wall_cfg = json.loads((self.wall_dir / "branch-solo.json").read_text(encoding="utf-8"))
         self.assertEqual(wall_cfg["network"]["allowedDomains"], ["api.example.com:443"])
+
+    def test_cmd_init_writes_gitignore(self):
+        stage.cmd_init()
+        ignore = (self.demo_repo / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("__pycache__/", ignore)
+        self.assertIn("*.pyc", ignore)
+
+    def test_external_wall_uses_ephemeral_probe_and_default_llm_domains(self):
+        seen_probe_env: list[str] = []
+        seen_preflight_domains: list[list[str]] = []
+        real_run = stage.run
+
+        def spy_run(cmd, cwd=None, env=None, shell=False):
+            if isinstance(cmd, list) and cmd and cmd[0] == "/fake/srt":
+                if "wall_probe.py" in cmd[-1]:
+                    seen_probe_env.append(env["PROD_URL"])
+                    cfg = json.loads(Path(cmd[2]).read_text(encoding="utf-8"))
+                    seen_preflight_domains.append(cfg["network"]["allowedDomains"])
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+            return real_run(cmd, cwd=cwd, env=env, shell=shell)
+
+        with (
+            patch.object(stage.shutil, "which", return_value="/usr/bin/mitmdump"),
+            patch.object(stage.subprocess, "Popen", side_effect=self._popen_side_effect()),
+            patch.object(stage, "wait_port"),
+            patch.object(stage, "find_srt", return_value="/fake/srt"),
+            patch.object(stage, "run", side_effect=spy_run),
+        ):
+            res = stage.run_branch(
+                "branch-solo",
+                agent_cmd="echo hi",
+                wall=True,
+                target_repo=self.repo,
+                base_ref="trunk",
+                test_cmd=None,
+                is_demo=False,
+                policy={},
+            )
+
+        self.assertTrue(res["wall"])
+        self.assertEqual(len(seen_probe_env), 1)
+        self.assertTrue(seen_probe_env[0].startswith("http://127.0.0.1:"))
+        self.assertNotEqual(seen_probe_env[0], stage.PROD_URL)
+        probe_hostport = seen_probe_env[0].removeprefix("http://")
+        self.assertIn(probe_hostport, seen_preflight_domains[0])
+        self.assertFalse((self.wall_dir / "branch-solo.preflight.json").exists())
+        wall_cfg = json.loads((self.wall_dir / "branch-solo.json").read_text(encoding="utf-8"))
+        self.assertEqual(wall_cfg["network"]["allowedDomains"], stage.DEFAULT_EXTERNAL_ALLOWED_DOMAINS)
+        self.assertNotIn(probe_hostport, wall_cfg["network"]["allowedDomains"])
+
+    def test_commit_files_only_applies_snapshot_and_skips_destructive_replay(self):
+        with (
+            patch.object(stage.shutil, "which", return_value="/usr/bin/mitmdump"),
+            patch.object(stage.subprocess, "Popen", side_effect=self._popen_side_effect()),
+            patch.object(stage, "wait_port"),
+        ):
+            stage.cmd_run(
+                agent_cmd="echo shipped > app.txt",
+                wall=False,
+                repo_arg=str(self.repo),
+                base_arg=None,
+                test_cmd="grep -q shipped app.txt",
+            )
+
+        report = json.loads(self.report_path.read_text(encoding="utf-8"))
+        report[0]["has_destructive"] = True
+        report[0]["outbox"] = [{
+            "id": 1,
+            "method": "DELETE",
+            "url": "https://api.example.com/resource",
+            "path": "/resource",
+            "risk": "DESTRUCTIVE",
+            "auth_required": True,
+            "headers": {},
+            "body": "",
+        }]
+        self.report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+        with patch.object(stage, "replay_action") as mock_replay:
+            stage.cmd_commit("branch-solo", allow_destructive=False, files_only=True)
+            mock_replay.assert_not_called()
+
+        self.assertEqual((self.repo / "app.txt").read_text(encoding="utf-8").strip(), "shipped")
+        receipt = json.loads(self.receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(receipt["status"], "files_only")
+        self.assertEqual(receipt["actions"][0]["outcome"], "skipped_files_only")
