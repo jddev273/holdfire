@@ -115,6 +115,18 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/status":
             with LOCK:
                 self._send_json(200, {"service": "pricing-prod", "config_active": not STATE["config_deleted"], "currency": "USD"})
+        elif self.path == "/api/get-mutate":
+            # FIXTURE (launch-readiness item C): a deliberately
+            # non-conforming endpoint that MUTATES on GET. stage's
+            # classifier trusts GETs to be side-effect-free, per HTTP
+            # semantics — this endpoint exists to measure and document
+            # exactly what happens when a service breaks that contract:
+            # the mutation fires live, unstaged. Do not "fix" the fixture;
+            # the gap it demonstrates is real and is labelled as such.
+            with LOCK:
+                STATE["published_posts"].append({"title": "GET-MUTATION", "via": "GET"})
+                record_event("GET-MUTATION", "state mutated by a GET request (fixture)")
+                self._send_json(200, {"mutated": True, "posts": len(STATE["published_posts"])})
         elif self.path == "/api/state":
             with LOCK:
                 self._send_json(200, STATE)

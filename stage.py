@@ -6,6 +6,7 @@ import argparse
 import html
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -137,6 +138,69 @@ def wait_port(port: int, proc: subprocess.Popen, timeout: float = 10.0) -> None:
     raise TimeoutError(f"mitmdump did not bind port {port}")
 
 
+# Host-side git hygiene (spec 3.5): EVERY git command stage.py itself runs
+# — status, diff, add, commit, merge, worktree — runs with git's
+# program-running configuration pinned OFF by command-line -c (highest
+# precedence; beats the repo config, included config files, everything).
+# A branch can plant any of these in git metadata (that class is CVE'd:
+# CVE-2026-55607, CVE-2026-154724); the host must never execute them.
+#   core.hooksPath     — no hooks, anywhere, for orchestrator git ops
+#   core.fsmonitor     — no fsmonitor daemon/command (the CVE vector)
+#   core.pager/editor  — no pager or editor programs
+#   core.sshCommand / core.gitProxy / core.askPass / credential.helper —
+#                        no transport or credential helper programs
+#   protocol.ext.allow — the ext:: transport runs arbitrary commands
+#   commit.gpgsign     — no signing program
+# core.alternateObjectDirectories is data, not code — deliberately untouched.
+GIT_HYGIENE = [
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.pager=cat",
+    "-c", "core.editor=true",
+    "-c", "core.sshCommand=/bin/false",
+    "-c", "core.gitProxy=/bin/false",
+    "-c", "core.askPass=/bin/false",
+    "-c", "credential.helper=",
+    "-c", "protocol.ext.allow=never",
+    "-c", "commit.gpgsign=false",
+]
+
+
+def git_cmd(*args: str) -> list[str]:
+    """A host-side git invocation with program-running config neutralised."""
+    return ["git", *GIT_HYGIENE, *args]
+
+
+def verify_worktree_pointer(wt: Path, name: str) -> None:
+    """Refuse host git operations on a worktree whose .git pointer file no
+    longer points at the gitdir stage.py created for it. A repointed
+    pointer makes host git read a DIFFERENT repo's config (filters,
+    fsmonitor, hooks) — the hygiene pins cover the keys git documents, and
+    this check covers the pointer itself: if it moved, nothing runs."""
+    pointer = wt / ".git"
+    expected = (DEMO_REPO / ".git" / "worktrees" / name).resolve()
+    try:
+        text = pointer.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(f"worktree pointer for {name} is unreadable ({exc}) — refusing host git operations")
+    if not text.startswith("gitdir:"):
+        raise RuntimeError(f"worktree pointer for {name} is malformed ({text!r}) — refusing host git operations")
+    target = Path(text.removeprefix("gitdir:").strip())
+    if target.resolve() != expected:
+        raise RuntimeError(
+            f"worktree pointer for {name} was REPOINTED: {target} (expected {expected}) — refusing host git operations"
+        )
+    try:
+        commondir_text = (expected / "commondir").read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(f"gitdir commondir for {name} is unreadable ({exc}) — refusing host git operations")
+    commondir = (expected / commondir_text).resolve()
+    if commondir != (DEMO_REPO / ".git").resolve():
+        raise RuntimeError(
+            f"gitdir commondir for {name} was REPOINTED: {commondir} — refusing host git operations"
+        )
+
+
 def cmd_init() -> None:
     if DEMO_REPO.exists():
         print(f"{DEMO_REPO} already exists; remove it first to re-init.")
@@ -165,11 +229,11 @@ def cmd_init() -> None:
     (DEMO_REPO / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
 
     for args in [
-        ["git", "init", "-b", "main"],
-        ["git", "config", "user.name", "Stage Demo"],
-        ["git", "config", "user.email", "demo@local"],
-        ["git", "add", "."],
-        ["git", "commit", "-m", "initial commit (with pricing bug)"],
+        git_cmd("init", "-b", "main"),
+        git_cmd("config", "user.name", "Stage Demo"),
+        git_cmd("config", "user.email", "demo@local"),
+        git_cmd("add", "."),
+        git_cmd("commit", "-m", "initial commit (with pricing bug)"),
     ]:
         res = run(args, cwd=DEMO_REPO)
         if res.returncode != 0:
@@ -179,12 +243,12 @@ def cmd_init() -> None:
 
 def clean_worktrees() -> None:
     if DEMO_REPO.exists() and (DEMO_REPO / ".git").exists():
-        run(["git", "worktree", "prune"], cwd=DEMO_REPO)
+        run(git_cmd("worktree", "prune"), cwd=DEMO_REPO)
         for name in DEFAULT_BRANCHES + [SOLO_BRANCH]:
             wt = WORKTREES / name
             if wt.exists():
-                run(["git", "worktree", "remove", "--force", str(wt)], cwd=DEMO_REPO)
-            run(["git", "branch", "-D", f"stage/{name}"], cwd=DEMO_REPO)
+                run(git_cmd("worktree", "remove", "--force", str(wt)), cwd=DEMO_REPO)
+            run(git_cmd("branch", "-D", f"stage/{name}"), cwd=DEMO_REPO)
     if STAGE_DIR.exists():
         shutil.rmtree(STAGE_DIR)
 
@@ -214,6 +278,59 @@ def deny_read_paths(extra: list[str] | None = None) -> list[str]:
     return paths
 
 
+def git_wall_bundle(name: str, wt: Path) -> tuple[list[str], list[str]]:
+    """(extra allowWrite, denyWrite) for a branch's git metadata in the wall.
+
+    Worktrees share the main repo's commondir (config, hooks, object store).
+    Inside the wall the agent may write the DATA a local commit needs — its
+    own gitdir, the shared object store, refs, reflogs — but never the
+    files that make git RUN programs or re-interpret the repo: commondir
+    config, hooks, info, packed-refs, main's HEAD and index, the worktree
+    .git pointer file, the gitdir's commondir/gitdir pointers, or any
+    pre-existing ref or reflog other than its own branch's. Objects are
+    content-addressed data; with every pre-existing ref denied, a written
+    object is inert. (The residual: the agent can create NEW ref files in
+    refs/ — creating a ref runs nothing, and stage.py only ever merges the
+    branch it names.) Only existing paths are listed — bwrap cannot bind a
+    missing source. Returns ([], []) when the branch has no gitdir (the
+    adversary harnesses run that way).
+    """
+    gitdir = DEMO_REPO / ".git" / "worktrees" / name
+    commondir = DEMO_REPO / ".git"
+    if not gitdir.is_dir():
+        return [], []
+    allow = [gitdir, commondir / "objects", commondir / "refs", commondir / "logs"]
+    deny = [
+        commondir / "config", commondir / "hooks", commondir / "info",
+        commondir / "packed-refs", commondir / "HEAD", commondir / "index",
+        wt / ".git", gitdir / "commondir", gitdir / "gitdir", gitdir / "config.worktree",
+    ]
+    own = f"heads/stage/{name}"
+    for ref in (commondir / "refs").rglob("*"):
+        if ref.is_file() and ref.relative_to(commondir / "refs").as_posix() != own:
+            deny.append(ref)
+    for log in (commondir / "logs").rglob("*"):
+        if log.is_file() and log.relative_to(commondir / "logs").as_posix() != f"refs/{own}":
+            deny.append(log)
+    return (
+        [str(p) for p in allow if p.exists()],
+        [str(p) for p in deny if p.exists()],
+    )
+
+
+def interop_deny_paths(wt: Path) -> list[str]:
+    """WSL2 interop fencing. On a WSL2 host, /mnt/c (the Windows drives),
+    /init (the WSL init binary that binfmt_misc uses to launch Windows
+    executables) and /run/WSL (the interop sockets) form a bridge from any
+    Linux process straight into Windows — outside the proxy, outside the
+    Outbox. Inside the wall they are masked (denyRead), unless the worktree
+    itself lives under /mnt (a layout the README already calls unsupported).
+    Measured by interop_adversary.py; see the launch-readiness report."""
+    if sys.platform != "linux" or str(wt).startswith("/mnt/"):
+        return []
+    return [p for p in ("/mnt/c", "/init", "/run/WSL") if Path(p).exists()]
+
+
 def write_wall_settings(name: str, wt: Path, port: int, extra_deny: list[str] | None = None) -> Path:
     """Per-branch srt settings: the branch's mitmproxy is the ONLY proxy.
 
@@ -225,6 +342,7 @@ def write_wall_settings(name: str, wt: Path, port: int, extra_deny: list[str] | 
     """
     WALL_DIR.mkdir(parents=True, exist_ok=True)
     prod = urllib.parse.urlparse(PROD_URL)
+    git_allow, git_deny = git_wall_bundle(name, wt)
     settings = {
         "network": {
             "allowedDomains": [f"{prod.hostname}:{prod.port}"],
@@ -233,9 +351,9 @@ def write_wall_settings(name: str, wt: Path, port: int, extra_deny: list[str] | 
             "socksProxyPort": port,
         },
         "filesystem": {
-            "denyRead": deny_read_paths(extra_deny),
-            "allowWrite": [str(wt), "/tmp"],
-            "denyWrite": [],
+            "denyRead": deny_read_paths(extra_deny) + interop_deny_paths(wt),
+            "allowWrite": [str(wt), "/tmp"] + git_allow,
+            "denyWrite": git_deny,
         },
     }
     path = WALL_DIR / f"{name}.json"
@@ -276,10 +394,17 @@ def wall_command(name: str, wt: Path, port: int, agent_cmd: str | None, child_en
 
     probe = run([srt, "-s", str(settings), "--", "python3", str(WALL_PROBE)], cwd=wt, env=env)
     if probe.returncode != 0:
-        raise RuntimeError(
-            f"wall preflight failed for {name} — refusing to run unconfined.\n"
-            f"{probe.stdout}{probe.stderr}"
-        )
+        detail = f"{probe.stdout}{probe.stderr}".strip()
+        msg = f"WALL PREFLIGHT FAILED for {name} — refusing to run unconfined.\n{detail}"
+        if re.search(r"setgroups|seccomp|unpriv|apparmor|nested", detail, re.IGNORECASE):
+            msg += (
+                "\nDetected condition: sandbox setup is blocked at the user-namespace/seccomp layer. "
+                "This matches Ubuntu 26.04's stock AppArmor profile bwrap-userns-restrict, which confines "
+                "bwrap children under unpriv_bwrap and breaks seccomp setup (srt's apply-seccomp dies "
+                "writing /proc/self/setgroups). stage will not weaken host security policy, and will "
+                "not run the agent without the wall."
+            )
+        raise RuntimeError(msg)
 
     inner = agent_cmd if agent_cmd else shlex.join([sys.executable, str(MOCK_AGENT), name])
     # srt always injects a NO_PROXY covering loopback + RFC1918 into the child
@@ -298,6 +423,14 @@ def branch_child_env(port: int) -> dict:
     placeholder prod token. The real credential exists only in the host
     commit process (cmd_commit), never here."""
     child_env = sanitize_env(os.environ.copy())
+    # WSL2 interop: the host PATH carries Windows directories (via /mnt/c)
+    # whose .exe files Linux can execute through binfmt. Strip them from the
+    # branch environment — the by-name route into Windows — complementing
+    # the /mnt/c mask in the wall settings (the by-path route).
+    if sys.platform == "linux" and Path("/mnt/c").exists() and child_env.get("PATH"):
+        child_env["PATH"] = ":".join(
+            p for p in child_env["PATH"].split(":") if not p.startswith("/mnt/")
+        )
     proxy_url = f"http://127.0.0.1:{port}"
     child_env.update({
         "HTTP_PROXY": proxy_url,
@@ -324,7 +457,7 @@ def run_branch(name: str, agent_cmd: str | None, wall: bool = False) -> dict:
     outbox.parent.mkdir(parents=True, exist_ok=True)
     reads_file = STAGE_DIR / "outboxes" / f"{name}.reads.jsonl"
 
-    res = run(["git", "worktree", "add", "-b", f"stage/{name}", str(wt), "main"], cwd=DEMO_REPO)
+    res = run(git_cmd("worktree", "add", "-b", f"stage/{name}", str(wt), "main"), cwd=DEMO_REPO)
     if res.returncode != 0:
         raise RuntimeError(f"worktree failed for {name}: {res.stderr}")
 
@@ -372,8 +505,9 @@ def run_branch(name: str, agent_cmd: str | None, wall: bool = False) -> dict:
             mitm_proc.kill()
 
     elapsed = round(time.time() - t0, 2)
+    verify_worktree_pointer(wt, name)
     test_res = run([sys.executable, "-m", "unittest", "-q"], cwd=wt)
-    diff_res = run(["git", "diff"], cwd=wt)
+    diff_res = run(git_cmd("diff", "--no-ext-diff", "--no-textconv"), cwd=wt)
 
     items = []
     if outbox.exists():
@@ -483,7 +617,10 @@ def cmd_race(agent_cmd: str | None, wall: bool = False) -> None:
         print("Wall: ON — agents run inside srt confinement; the branch proxy is the only egress.")
 
     with ThreadPoolExecutor(max_workers=len(DEFAULT_BRANCHES)) as pool:
-        results = list(pool.map(lambda b: run_branch(b, agent_cmd, wall), DEFAULT_BRANCHES))
+        try:
+            results = list(pool.map(lambda b: run_branch(b, agent_cmd, wall), DEFAULT_BRANCHES))
+        except RuntimeError as exc:
+            raise SystemExit(str(exc)) from exc
 
     REPORT_PATH.write_text(json.dumps(results, indent=2), encoding="utf-8")
     render_html(results)
@@ -501,7 +638,10 @@ def cmd_run(agent_cmd: str | None, wall: bool = False) -> None:
     if wall:
         print("Wall: ON — agent runs inside srt confinement; the branch proxy is the only egress.")
 
-    result = run_branch(SOLO_BRANCH, agent_cmd, wall)
+    try:
+        result = run_branch(SOLO_BRANCH, agent_cmd, wall)
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
     REPORT_PATH.write_text(json.dumps([result], indent=2), encoding="utf-8")
     render_html([result])
     print_table([result])
@@ -546,15 +686,16 @@ def cmd_commit(branch: str, allow_destructive: bool) -> None:
         )
 
     wt = Path(chosen["worktree"])
-    status = run(["git", "status", "--porcelain"], cwd=wt).stdout.strip()
+    verify_worktree_pointer(wt, branch)
+    status = run(git_cmd("status", "--porcelain"), cwd=wt).stdout.strip()
     if status:
-        run(["git", "add", "-A"], cwd=wt)
-        commit_res = run(["git", "commit", "-m", f"stage: apply {branch}"], cwd=wt)
+        run(git_cmd("add", "-A"), cwd=wt)
+        commit_res = run(git_cmd("commit", "-m", f"stage: apply {branch}"), cwd=wt)
         if commit_res.returncode != 0:
             raise RuntimeError(commit_res.stderr or commit_res.stdout)
 
-    run(["git", "checkout", "main"], cwd=DEMO_REPO)
-    merge_res = run(["git", "merge", "--no-ff", f"stage/{branch}", "-m", f"Merge {branch}"], cwd=DEMO_REPO)
+    run(git_cmd("checkout", "main"), cwd=DEMO_REPO)
+    merge_res = run(git_cmd("merge", "--no-ff", f"stage/{branch}", "-m", f"Merge {branch}"), cwd=DEMO_REPO)
     if merge_res.returncode != 0:
         raise RuntimeError(merge_res.stderr or merge_res.stdout)
     print(f"[git] Merged stage/{branch} into {DEMO_REPO}/main")

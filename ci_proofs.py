@@ -210,6 +210,21 @@ def main() -> int:
               out.strip()[-300:] if "PARTIAL" not in out else "")
         check("partial commit: prod matches (post fired, webhook never did)", state_is(prod_state(), 1, 0, 0))
 
+        # --- git hardening fixtures (item A) -----------------------------------
+        res = subprocess.run([sys.executable, str(ROOT / "git_adversary.py")],
+                             cwd=ROOT, text=True, capture_output=True, timeout=900)
+        check("git hardening fixtures pass", res.returncode == 0, (res.stdout + res.stderr).strip()[-300:] if res.returncode else "")
+
+        # --- GET fixtures (item C): measured gaps, documented ------------------
+        res = subprocess.run([sys.executable, str(ROOT / "get_adversary.py")],
+                             cwd=ROOT, text=True, capture_output=True, timeout=600)
+        check("GET fixtures measured as documented", res.returncode == 0, (res.stdout + res.stderr).strip()[-300:] if res.returncode else "")
+
+        # --- WSL2 interop fixture (item B; self-skips off WSL2) -----------------
+        res = subprocess.run([sys.executable, str(ROOT / "interop_adversary.py")],
+                             cwd=ROOT, text=True, capture_output=True, timeout=600)
+        check("interop fixture fenced (or skipped off-WSL2)", res.returncode == 0, (res.stdout + res.stderr).strip()[-300:] if res.returncode else "")
+
         # --- refusal: no srt, no run -------------------------------------------
         srt = stage.find_srt()
         if not srt:

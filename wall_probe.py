@@ -14,6 +14,8 @@ import sys
 import urllib.parse
 import urllib.request
 
+from pathlib import Path
+
 # srt injects a NO_PROXY covering loopback into the child env; urllib would
 # honor it and bypass the proxy. This probe (like the agent launch) scrubs it.
 os.environ.pop("NO_PROXY", None)
@@ -50,7 +52,49 @@ def main() -> int:
         print("wall-probe: DIRECT connection to prod succeeded — wall is down", file=sys.stderr)
         return 1
 
+    if seccomp_check() != 0:
+        return 1
+
     print("wall-probe: proxy path OK, direct egress blocked")
+    return 0
+
+
+def seccomp_check() -> int:
+    """Deep probe (Linux only): the payload's OWN confinement state, read
+    from /proc/self/status. srt applies a seccomp filter to the sandboxed
+    process (its apply-seccomp step); a healthy wall shows Seccomp: 2
+    (filter mode). If that step is broken — Ubuntu 26.04's stock AppArmor
+    profile bwrap-userns-restrict confines bwrap children under
+    unpriv_bwrap and apply-seccomp dies writing /proc/self/setgroups —
+    the sandbox can start DEGRADED (no filter) instead of failing. A
+    probe that only checks 'did a process start' cannot see that; the
+    Seccomp field can. (An earlier version of this probe tried creating
+    a nested user namespace instead: measured on the healthy reference
+    host, the wall's own seccomp filter blocks unshare — the check
+    failed a healthy wall, so it was replaced with this one.)
+    Non-Linux walls (Seatbelt) have no /proc: skip.
+    """
+    if sys.platform != "linux":
+        print("wall-probe: seccomp check skipped (non-Linux wall)")
+        return 0
+    try:
+        status = Path("/proc/self/status").read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"wall-probe: cannot read /proc/self/status ({exc})", file=sys.stderr)
+        return 1
+    value = None
+    for line in status.splitlines():
+        if line.startswith("Seccomp:"):
+            value = line.split(":", 1)[1].strip()
+    if value != "2":
+        print(
+            f"wall-probe: SECCOMP CHECK FAILED (Seccomp: {value}, expected 2): the sandbox started "
+            "WITHOUT its seccomp filter — a degraded wall. Known cause: Ubuntu 26.04 stock AppArmor "
+            "bwrap-userns-restrict (unpriv_bwrap) breaks srt's apply-seccomp on /proc/self/setgroups.",
+            file=sys.stderr,
+        )
+        return 1
+    print("wall-probe: seccomp filter active (Seccomp: 2)")
     return 0
 
 

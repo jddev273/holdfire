@@ -1,9 +1,10 @@
 name: proof-suite
 
-# The full proof suite (ci_proofs.py) on both macOS architectures.
-# Verdicts come from the mock prod's own state, the read-log files, the
-# rendered diff, and adversary exit codes — never from stage.py self-report.
-# The same driver runs on WSL2/Linux as the dev-box regression.
+# The full proof suite (ci_proofs.py) on both macOS architectures, plus a
+# pinned Linux matrix. Verdicts come from the mock prod's own state, the
+# read-log files, the rendered diff, and adversary exit codes — never
+# from stage.py self-report. The same driver runs on WSL2 as the dev-box
+# regression.
 
 on:
   push:
@@ -41,4 +42,94 @@ jobs:
         run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Full proof suite
+        run: python3 ci_proofs.py
+
+  linux-24:
+    name: Linux (ubuntu-24.04, stock)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Start mock prod (install.sh's smoke race needs it live)
+        run: |
+          nohup python3 prod_server.py > prod.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -s http://127.0.0.1:9001/api/state > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          echo "prod did not come up"; cat prod.log; exit 1
+
+      - name: Stranger install test (fresh checkout, one command)
+        run: ./install.sh
+
+      - name: Put user-local tools on PATH for later steps
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Full proof suite (stock profile)
+        run: python3 ci_proofs.py
+
+  linux-26:
+    name: Linux (ubuntu-26.04, two-stage)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Start mock prod (install.sh's smoke race needs it live)
+        run: |
+          nohup python3 prod_server.py > prod.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -s http://127.0.0.1:9001/api/state > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          echo "prod did not come up"; cat prod.log; exit 1
+
+      - name: Stranger install test (fresh checkout, one command)
+        run: ./install.sh
+
+      - name: Put user-local tools on PATH for later steps
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Stage 1 — stock AppArmor profile must fail CLOSED, by name
+        run: |
+          ls -la /etc/apparmor.d/ | grep -i bwrap || echo "no bwrap profile file listed"
+          set +e
+          python3 stage.py race --wall > stage1.log 2>&1
+          rc=$?
+          set -e
+          cat stage1.log
+          if [ $rc -eq 0 ]; then
+            echo "UNEXPECTED: walled race succeeded under the stock 26.04 profile — investigate before trusting this cell"
+            exit 1
+          fi
+          grep -q "WALL PREFLIGHT FAILED" stage1.log || { echo "failed, but NOT via the named preflight refusal — investigate"; exit 1; }
+          echo "Stage 1 verdict: fail-closed with the named refusal, as required"
+
+      - name: Stage 2 — CI-only AppArmor adjustment (throwaway runner only)
+        run: |
+          # This changes the profile on an ephemeral CI runner so the full
+          # suite can run. It is NOT guidance for user machines: stage's
+          # docs name the condition and the vendor-documented option and
+          # leave the choice to the user.
+          cat > /tmp/bwrap-unconfined <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+          sudo cp /tmp/bwrap-unconfined /etc/apparmor.d/bwrap-unconfined
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap-unconfined
+
+      - name: Stage 2 — full proof suite (adjusted profile)
         run: python3 ci_proofs.py
